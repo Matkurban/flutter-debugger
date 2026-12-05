@@ -86,6 +86,36 @@ impl DiskCache {
             .cloned()
     }
 
+    /// Looks up the selected device for `project_root`, checking:
+    /// 1. The canonical runnable root (e.g. `<plugin>/example` when called from `<plugin>`)
+    /// 2. `project_root` itself
+    /// 3. Enclosing ancestor plugin/workspace roots (up to 4 levels) that have `pubspec.yaml` or `melos.yaml`
+    pub fn get_selected_device_with_fallback(&self, project_root: &Path) -> Option<String> {
+        let store: SelectedDevicesStore = self
+            .read_json(&self.root_dir.join("selected_devices.json"))
+            .unwrap_or_default();
+
+        let canonical = resolve_canonical_device_key(project_root);
+        if let Some(dev) = store.by_project.get(&normalize_project_key(&canonical)) {
+            return Some(dev.clone());
+        }
+
+        let direct_key = normalize_project_key(project_root);
+        if let Some(dev) = store.by_project.get(&direct_key) {
+            return Some(dev.clone());
+        }
+
+        for ancestor in project_root.ancestors().skip(1).take(4) {
+            if (ancestor.join("pubspec.yaml").is_file() || ancestor.join("melos.yaml").is_file())
+                && let Some(dev) = store.by_project.get(&normalize_project_key(ancestor))
+            {
+                return Some(dev.clone());
+            }
+        }
+
+        None
+    }
+
     pub fn set_selected_device(&self, project_root: &Path, device_id: &str) {
         let path = self.root_dir.join("selected_devices.json");
         let mut store: SelectedDevicesStore = self.read_json(&path).unwrap_or_default();
@@ -128,6 +158,16 @@ pub fn is_fresh(fetched_at_unix: u64, ttl_secs: u64) -> bool {
 
 pub use flutter_debugger_protocol::normalize_project_key;
 
+/// Resolves the canonical project root key used for storing/reading `selected_devices.json`.
+///
+/// When `project_root` is a non-runnable plugin/package root with a unique runnable `example/`,
+/// this maps to `<root>/example` so CLI commands run at the plugin root and CodeLens clicks
+/// inside `example/lib/main.dart` share the exact same key.
+pub fn resolve_canonical_device_key(project_root: &Path) -> PathBuf {
+    crate::project::resolve_canonical_runnable_root(project_root)
+        .unwrap_or_else(|| project_root.to_path_buf())
+}
+
 /// Result of resolving which Flutter device a DAP or `ctl run` session should target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedDevice {
@@ -159,9 +199,10 @@ pub fn extract_device_flag_from_args(args: &[String]) -> Option<String> {
 
 /// Resolves the effective Flutter device ID for `project_root`:
 /// 1. Explicit device (`deviceId` in `.zed/debug.json` or CLI `--device`) always wins.
-/// 2. Persisted `selected_devices.json` selection is respected unless a fresh (<=120s)
-///    non-empty `devices.json` cache proves it is offline, in which case an online
-///    platform-compatible device is auto-selected with a user-facing notice.
+/// 2. Persisted `selected_devices.json` selection (checking canonical runnable root, `project_root`,
+///    and enclosing plugin/workspace roots) is respected unless a fresh (<=120s) non-empty
+///    `devices.json` cache proves it is offline OR incompatible with the runnable app's enabled
+///    platforms, in which case an online platform-compatible device is auto-selected with a notice.
 /// 3. If no device was ever selected, auto-selects the highest-priority platform-compatible
 ///    device from `devices.json` with a user-facing notice.
 pub fn resolve_effective_device(
@@ -179,33 +220,51 @@ pub fn resolve_effective_device(
         });
     }
 
-    let selected = cache.get_selected_device(project_root);
+    let runnable_root = resolve_canonical_device_key(project_root);
+    let enabled_platforms = crate::project::detect_enabled_platforms(&runnable_root);
+    let selected = cache.get_selected_device_with_fallback(&runnable_root);
     let device_cache = cache.load_devices();
 
     if let Some(selected_id) = selected {
-        let cache_proves_offline = device_cache.as_ref().is_some_and(|dc| {
-            !dc.devices.is_empty()
-                && is_fresh(dc.fetched_at_unix, 120)
-                && !dc.devices.iter().any(|d| d.id == selected_id)
-        });
-
-        if !cache_proves_offline {
-            return Some(ResolvedDevice {
-                id: selected_id,
-                auto_selected_notice: None,
-            });
-        }
-
         if let Some(dc) = device_cache.as_ref()
-            && let Some(best) = pick_best_default_device(project_root, &dc.devices)
+            && !dc.devices.is_empty()
+            && is_fresh(dc.fetched_at_unix, 120)
         {
-            return Some(ResolvedDevice {
-                id: best.id.clone(),
-                auto_selected_notice: Some(format!(
-                    "Previously selected device \"{selected_id}\" is offline; auto-selected {} ({}). Run \"Flutter: Select Device\" to switch.",
-                    best.name, best.id
-                )),
-            });
+            if let Some(online_dev) = dc.devices.iter().find(|d| d.id == selected_id) {
+                if is_device_compatible_with_platforms(online_dev, &enabled_platforms) {
+                    return Some(ResolvedDevice {
+                        id: selected_id,
+                        auto_selected_notice: None,
+                    });
+                }
+
+                if let Some(best) = pick_best_default_device(&runnable_root, &dc.devices) {
+                    return Some(ResolvedDevice {
+                        id: best.id.clone(),
+                        auto_selected_notice: Some(format!(
+                            "Selected device \"{selected_id}\" is not supported by this project's enabled platforms ({}); auto-selected {} ({}). Run \"Flutter: Select Device\" to switch.",
+                            enabled_platforms.join(", "),
+                            best.name,
+                            best.id
+                        )),
+                    });
+                }
+
+                return Some(ResolvedDevice {
+                    id: selected_id,
+                    auto_selected_notice: None,
+                });
+            }
+
+            if let Some(best) = pick_best_default_device(&runnable_root, &dc.devices) {
+                return Some(ResolvedDevice {
+                    id: best.id.clone(),
+                    auto_selected_notice: Some(format!(
+                        "Previously selected device \"{selected_id}\" is offline; auto-selected {} ({}). Run \"Flutter: Select Device\" to switch.",
+                        best.name, best.id
+                    )),
+                });
+            }
         }
 
         return Some(ResolvedDevice {
@@ -216,7 +275,7 @@ pub fn resolve_effective_device(
 
     if let Some(dc) = device_cache
         && !dc.devices.is_empty()
-        && let Some(best) = pick_best_default_device(project_root, &dc.devices)
+        && let Some(best) = pick_best_default_device(&runnable_root, &dc.devices)
     {
         return Some(ResolvedDevice {
             id: best.id.clone(),
@@ -230,7 +289,7 @@ pub fn resolve_effective_device(
     None
 }
 
-fn device_platform_dir(device: &FlutterDevice) -> Option<&'static str> {
+pub fn device_platform_dir(device: &FlutterDevice) -> Option<&'static str> {
     let plat = device.target_platform.to_ascii_lowercase();
     let id = device.id.to_ascii_lowercase();
 
@@ -249,6 +308,16 @@ fn device_platform_dir(device: &FlutterDevice) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+pub fn is_device_compatible_with_platforms(
+    device: &FlutterDevice,
+    enabled_platforms: &[&str],
+) -> bool {
+    if enabled_platforms.is_empty() {
+        return true;
+    }
+    device_platform_dir(device).is_some_and(|p| enabled_platforms.contains(&p))
 }
 
 fn device_priority_tier(device: &FlutterDevice) -> u8 {
@@ -290,21 +359,14 @@ fn pick_best_default_device<'a>(
     project_root: &Path,
     devices: &'a [FlutterDevice],
 ) -> Option<&'a FlutterDevice> {
-    const PLATFORM_DIRS: [&str; 6] = ["macos", "ios", "android", "web", "linux", "windows"];
-    let enabled_platforms: Vec<&str> = PLATFORM_DIRS
-        .iter()
-        .copied()
-        .filter(|dir| project_root.join(dir).is_dir())
-        .collect();
+    let enabled_platforms = crate::project::detect_enabled_platforms(project_root);
 
     let candidates: Vec<&FlutterDevice> = if enabled_platforms.is_empty() {
         devices.iter().collect()
     } else {
         devices
             .iter()
-            .filter(|dev| {
-                device_platform_dir(dev).is_some_and(|p| enabled_platforms.contains(&p))
-            })
+            .filter(|dev| is_device_compatible_with_platforms(dev, &enabled_platforms))
             .collect()
     };
 

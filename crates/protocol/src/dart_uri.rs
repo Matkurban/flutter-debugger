@@ -26,6 +26,44 @@ type PackageConfigCache = HashMap<PathBuf, (Option<SystemTime>, Arc<PackageConfi
 
 static PACKAGE_CONFIG_CACHE: OnceLock<Mutex<PackageConfigCache>> = OnceLock::new();
 
+/// Finds `.dart_tool/package_config.json` starting at `start_dir` and walking upward
+/// to support Dart 3.5+ Pub Workspaces where member packages share a workspace-root `.dart_tool/`.
+pub fn find_workspace_package_config(start_dir: &Path) -> Option<PathBuf> {
+    let dir = if start_dir.is_file() {
+        start_dir.parent()?
+    } else {
+        start_dir
+    };
+
+    for ancestor in dir.ancestors() {
+        let candidate = ancestor.join(".dart_tool").join("package_config.json");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Returns all resolved local package root directories referenced by the effective
+/// `.dart_tool/package_config.json` for `project_root` (including ancestor Pub Workspace configs).
+pub fn list_package_config_roots(project_root: &Path) -> Vec<PathBuf> {
+    let Some(config_path) = find_workspace_package_config(project_root) else {
+        return Vec::new();
+    };
+    let Some(config_dir) = config_path.parent() else {
+        return Vec::new();
+    };
+    let Some(parsed) = load_package_config(&config_path) else {
+        return Vec::new();
+    };
+
+    parsed
+        .packages
+        .iter()
+        .filter_map(|entry| resolve_package_root_uri(&entry.root_uri, config_dir))
+        .collect()
+}
+
 fn load_package_config(config_path: &Path) -> Option<Arc<PackageConfigFile>> {
     let mtime = fs::metadata(config_path).ok()?.modified().ok();
     let cache = PACKAGE_CONFIG_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -132,11 +170,11 @@ pub fn resolve_dart_uri_to_local_path(uri: &str, project_root: Option<&Path>) ->
     if let Some(pkg_spec) = trimmed.strip_prefix("package:") {
         let (pkg_name, rel_path) = pkg_spec.split_once('/')?;
         let root = project_root?;
-        let config_dir = root.join(".dart_tool");
-        let config_path = config_dir.join("package_config.json");
-        if let Some(parsed) = load_package_config(&config_path)
+        if let Some(config_path) = find_workspace_package_config(root)
+            && let Some(config_dir) = config_path.parent()
+            && let Some(parsed) = load_package_config(&config_path)
             && let Some(entry) = parsed.packages.iter().find(|p| p.name == pkg_name)
-            && let Some(pkg_root) = resolve_package_root_uri(&entry.root_uri, &config_dir)
+            && let Some(pkg_root) = resolve_package_root_uri(&entry.root_uri, config_dir)
         {
             let package_sub = entry
                 .package_uri
@@ -803,5 +841,53 @@ mod tests {
         let first = load_package_config(&config_path).expect("load 1");
         let second = load_package_config(&config_path).expect("load 2");
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn resolves_pub_workspace_member_package_uris_from_ancestor_package_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws_root = dir.path().join("monorepo");
+        let dart_tool = ws_root.join(".dart_tool");
+        let app_root = ws_root.join("apps").join("mobile");
+        let core_lib = ws_root.join("packages").join("core").join("lib");
+        fs::create_dir_all(&dart_tool).expect("mkdir .dart_tool");
+        fs::create_dir_all(&app_root).expect("mkdir app");
+        fs::create_dir_all(&core_lib).expect("mkdir core/lib");
+
+        let core_file = core_lib.join("math.dart");
+        fs::write(&core_file, "int add(int a, int b) => a + b;\n").expect("write core file");
+
+        let pkg_config = json!({
+            "configVersion": 2,
+            "packages": [
+                {
+                    "name": "mobile",
+                    "rootUri": "../apps/mobile",
+                    "packageUri": "lib/"
+                },
+                {
+                    "name": "core",
+                    "rootUri": "../packages/core",
+                    "packageUri": "lib/"
+                }
+            ]
+        });
+        fs::write(
+            dart_tool.join("package_config.json"),
+            serde_json::to_vec_pretty(&pkg_config).expect("json"),
+        )
+        .expect("write workspace package_config");
+
+        let frame = "#0 add (package:core/math.dart:1:5)\n";
+        let (rewritten, first) = rewrite_dart_output_paths(frame, &app_root);
+        let expected_uri = format_zed_file_uri(&core_file, Some(1), Some(5));
+        assert_eq!(rewritten, format!("#0 add ({expected_uri})\n"));
+        assert_eq!(
+            first,
+            Some((clean_relative_segments(&core_file), 1, Some(5)))
+        );
+
+        let roots = list_package_config_roots(&app_root);
+        assert!(roots.contains(&clean_relative_segments(&ws_root.join("packages/core"))));
     }
 }

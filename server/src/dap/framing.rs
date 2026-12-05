@@ -9,7 +9,11 @@ use crate::cache::{
     DiskCache, extract_device_flag_from_args, now_unix, resolve_effective_device,
 };
 use crate::ipc::{DebugLibraryScope, ExceptionPauseMode, OverlayState};
-use crate::project::{ProjectKind, find_project_for_path, resolve_sdk_executable};
+use crate::project::{
+    ProjectKind, RunnableTargetResolution, find_project_for_path, inspect_project_dir,
+    is_pure_dart_script_path, primary_entrypoint, resolve_canonical_runnable_root,
+    resolve_runnable_targets, resolve_sdk_executable, strip_prefix_normalized,
+};
 
 /// Resolved target info computed lazily when `launch` or `attach` arrives.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,7 +24,7 @@ pub struct ResolvedAdapterTarget {
     pub is_test: bool,
     pub mode: String,
     pub device_id: Option<String>,
-    pub device_notice: Option<String>,
+    pub notices: Vec<String>,
 }
 
 pub struct ProxySessionState {
@@ -258,10 +262,13 @@ pub fn is_test_launch_request(args: &serde_json::Map<String, Value>) -> bool {
 }
 
 /// Enhances a `launch` or `attach` DAP request with:
-/// - Monorepo-aware `cwd` resolution (walks up from `program` first)
+/// - Relative `cwd` normalization against `default_cwd`
+/// - Monorepo-aware `cwd` resolution + subpackage `program` & `dartDefineFromFile` path rebasing
+/// - Automatic redirection from non-runnable plugin/workspace roots to unique runnable `example/`
+///   or sub-app targets (returning a clear `Err` on multi-app ambiguity or library-only packages)
+/// - Pure Dart script handling (`tool/*.dart`, `bin/*.dart` inside Flutter projects)
 /// - FVM/SDK executable detection & `--test` detection
-/// - Device resolution translated into `toolArgs: ["-d", "<deviceId>"]` (since `flutter debug_adapter`
-///   ignores the top-level `deviceId` DAP field and only reads `-d` / `--device-id` in `toolArgs`)
+/// - Device resolution translated into `toolArgs: ["-d", "<deviceId>"]`
 /// - `flutterMode` -> `--profile` / `--release` (`+ noDebug: true`) in `toolArgs`
 /// - `flavor` -> `--flavor` and `dartDefineFromFile` -> `--dart-define-from-file=...`
 pub fn resolve_and_enrich_launch_or_attach(
@@ -269,21 +276,36 @@ pub fn resolve_and_enrich_launch_or_attach(
     cache: &DiskCache,
     default_cwd: &Path,
     custom_sdk_path: Option<&str>,
-) -> Option<ResolvedAdapterTarget> {
-    let command = msg.get("command").and_then(Value::as_str)?;
+) -> Result<Option<ResolvedAdapterTarget>, String> {
+    let Some(command) = msg.get("command").and_then(Value::as_str) else {
+        return Ok(None);
+    };
     if command != "launch" && command != "attach" {
-        return None;
+        return Ok(None);
     }
     let is_launch = command == "launch";
 
-    let args = msg.get_mut("arguments")?.as_object_mut()?;
+    let Some(args) = msg.get_mut("arguments").and_then(Value::as_object_mut) else {
+        return Ok(None);
+    };
 
-    let raw_cwd = args
+    // 1. Normalize `cwd`: join relative `cwd` with `default_cwd`
+    let raw_cwd = match args
         .get("cwd")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| default_cwd.to_path_buf());
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(cwd_str) => {
+            let p = Path::new(cwd_str);
+            if p.is_absolute() {
+                flutter_debugger_protocol::clean_relative_segments(p)
+            } else {
+                flutter_debugger_protocol::clean_relative_segments(&default_cwd.join(p))
+            }
+        }
+        None => default_cwd.to_path_buf(),
+    };
 
     let program_str = args
         .get("program")
@@ -292,33 +314,171 @@ pub fn resolve_and_enrich_launch_or_attach(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
-    let candidate_path = match &program_str {
-        Some(prog) => {
-            let p = Path::new(prog);
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                raw_cwd.join(p)
+    let is_test = is_launch && is_test_launch_request(args);
+    let mut notices: Vec<String> = Vec::new();
+
+    let candidate_path = program_str.as_ref().map(|prog| {
+        let p = Path::new(prog);
+        if p.is_absolute() {
+            flutter_debugger_protocol::clean_relative_segments(p)
+        } else {
+            flutter_debugger_protocol::clean_relative_segments(&raw_cwd.join(p))
+        }
+    });
+
+    let program_exists_on_disk = candidate_path.as_ref().is_some_and(|p| p.exists());
+    let is_default_fallback_program = matches!(
+        program_str.as_deref(),
+        None | Some("lib/main.dart") | Some("bin/main.dart")
+    );
+
+    // 2. Resolve target project_root, project_kind, and rebase `program`
+    let (project_root, mut project_kind, resolved_program_rel) = if is_launch
+        && !is_test
+        && !program_exists_on_disk
+        && is_default_fallback_program
+    {
+        match resolve_runnable_targets(&raw_cwd) {
+            RunnableTargetResolution::Unique {
+                project,
+                redirected,
+            } => {
+                let entry = primary_entrypoint(&project)
+                    .or_else(|| program_str.clone())
+                    .unwrap_or_else(|| "lib/main.dart".to_string());
+                args.insert("program".to_string(), json!(entry));
+                if redirected {
+                    let rel_dir = strip_prefix_normalized(&project.root, &raw_cwd)
+                        .map(|r| r.to_string_lossy().replace('\\', "/"))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| project.root.display().to_string());
+                    notices.push(format!(
+                        "Redirected launch from `{}` to `{rel_dir}/` ({entry}).",
+                        raw_cwd.display()
+                    ));
+                }
+                (project.root, project.kind, Some(entry))
+            }
+            RunnableTargetResolution::Ambiguous { candidates } => {
+                let list: Vec<String> = candidates
+                    .iter()
+                    .map(|c| {
+                        let rel = strip_prefix_normalized(&c.root, &raw_cwd)
+                            .map(|r| r.to_string_lossy().replace('\\', "/"))
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| c.root.display().to_string());
+                        format!("  - {rel} ({:?})", c.role)
+                    })
+                    .collect();
+                return Err(format!(
+                    "Multiple runnable Dart/Flutter apps found under `{}`:\n{}\nRun `flutter-debugger-server init-zed` to generate per-app presets or set `\"cwd\"` in `.zed/debug.json`.",
+                    raw_cwd.display(),
+                    list.join("\n")
+                ));
+            }
+            RunnableTargetResolution::None { base_project } => {
+                if let Some(proj) = base_project {
+                    return Err(format!(
+                        "`{}` is a {:?} library package with no runnable entrypoint (no `example/` app or `bin/` executable). Use \"Current Test (Breakpoints)\" or \"All Tests (Breakpoints)\" to debug tests instead.",
+                        proj.root.display(),
+                        proj.role
+                    ));
+                }
+                return Err(format!(
+                    "No runnable Dart/Flutter project found in or under `{}`.",
+                    raw_cwd.display()
+                ));
             }
         }
-        None => raw_cwd.clone(),
+    } else if !is_launch && !program_exists_on_disk {
+        // Attach request: resolve canonical runnable root (e.g. plugin root -> `example/`) so
+        // selected_device and session matching stay aligned.
+        let project_info = resolve_canonical_runnable_root(&raw_cwd)
+            .and_then(|r| inspect_project_dir(&r))
+            .or_else(|| find_project_for_path(&raw_cwd));
+        let root = project_info
+            .as_ref()
+            .map(|p| p.root.clone())
+            .unwrap_or_else(|| raw_cwd.clone());
+        let kind = project_info
+            .as_ref()
+            .map(|p| p.kind)
+            .unwrap_or(ProjectKind::Flutter);
+        (root, kind, program_str.clone())
+    } else {
+        let project_info = candidate_path
+            .as_deref()
+            .and_then(find_project_for_path)
+            .or_else(|| find_project_for_path(&raw_cwd));
+
+        let root = project_info
+            .as_ref()
+            .map(|p| p.root.clone())
+            .unwrap_or_else(|| raw_cwd.clone());
+        let kind = project_info
+            .as_ref()
+            .map(|p| p.kind)
+            .unwrap_or(ProjectKind::Flutter);
+
+        // Rebase `program` relative to resolved `project_root` when targeting a subpackage
+        let mut rebased = program_str.clone();
+        if let Some(ref abs_prog) = candidate_path
+            && let Some(rel) = strip_prefix_normalized(abs_prog, &root)
+        {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if !rel_str.is_empty() && Some(rel_str.as_str()) != program_str.as_deref() {
+                args.insert("program".to_string(), json!(rel_str));
+                rebased = Some(rel_str);
+            }
+        }
+
+        (root, kind, rebased)
     };
 
-    let project_info =
-        find_project_for_path(&candidate_path).or_else(|| find_project_for_path(&raw_cwd));
+    // 3. Pure Dart scripts inside Flutter projects (`tool/*.dart`, `bin/*.dart` without Flutter imports)
+    if is_launch
+        && !is_test
+        && project_kind == ProjectKind::Flutter
+        && let Some(ref prog_rel) = resolved_program_rel
+    {
+        let abs_prog = if Path::new(prog_rel).is_absolute() {
+            PathBuf::from(prog_rel)
+        } else {
+            project_root.join(prog_rel)
+        };
+        if is_pure_dart_script_path(&abs_prog, &project_root, None) {
+            project_kind = ProjectKind::Dart;
+        }
+    }
 
-    let project_root = project_info
-        .as_ref()
-        .map(|p| p.root.clone())
-        .unwrap_or_else(|| raw_cwd.clone());
-    let project_kind = project_info
-        .as_ref()
-        .map(|p| p.kind)
-        .unwrap_or(ProjectKind::Flutter);
+    // Rebase relative `dartDefineFromFile` if `project_root` changed from `raw_cwd`
+    let dart_define_file = args
+        .get("dartDefineFromFile")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw_file| {
+            let p = Path::new(raw_file);
+            if p.is_absolute() || project_root.join(p).exists() {
+                raw_file.to_string()
+            } else {
+                let from_raw = flutter_debugger_protocol::clean_relative_segments(&raw_cwd.join(p));
+                if from_raw.exists() {
+                    if let Some(rel) = strip_prefix_normalized(&from_raw, &project_root) {
+                        rel.to_string_lossy().replace('\\', "/")
+                    } else {
+                        from_raw.to_string_lossy().into_owned()
+                    }
+                } else {
+                    raw_file.to_string()
+                }
+            }
+        });
+    if let Some(ref define_file) = dart_define_file {
+        args.insert("dartDefineFromFile".to_string(), json!(define_file));
+    }
 
     args.insert("cwd".to_string(), json!(project_root.to_string_lossy()));
-
-    let is_test = is_launch && is_test_launch_request(args);
 
     let mode = args
         .get("flutterMode")
@@ -326,7 +486,7 @@ pub fn resolve_and_enrich_launch_or_attach(
         .unwrap_or("debug")
         .to_ascii_lowercase();
 
-    let is_integration_test = program_str
+    let is_integration_test = resolved_program_rel
         .as_deref()
         .is_some_and(|p| p.replace('\\', "/").contains("integration_test"));
     let needs_device = project_kind == ProjectKind::Flutter && (!is_test || is_integration_test);
@@ -363,29 +523,24 @@ pub fn resolve_and_enrich_launch_or_attach(
     let existing_cli_device = extract_device_flag_from_args(&tool_args)
         .or_else(|| extract_device_flag_from_args(&prog_args));
 
-    let (device_id, device_notice, inject_device_flag) =
-        if let Some(cli_dev) = existing_cli_device {
-            (Some(cli_dev), None, false)
-        } else if needs_device {
-            match resolve_effective_device(cache, &project_root, explicit_device_id.as_deref()) {
-                Some(resolved_dev) => {
-                    (Some(resolved_dev.id), resolved_dev.auto_selected_notice, true)
+    let (device_id, inject_device_flag) = if let Some(cli_dev) = existing_cli_device {
+        (Some(cli_dev), false)
+    } else if needs_device {
+        match resolve_effective_device(cache, &project_root, explicit_device_id.as_deref()) {
+            Some(resolved_dev) => {
+                if let Some(notice) = resolved_dev.auto_selected_notice {
+                    notices.push(notice);
                 }
-                None => (None, None, false),
+                (Some(resolved_dev.id), true)
             }
-        } else {
-            (explicit_device_id, None, false)
-        };
+            None => (None, false),
+        }
+    } else {
+        (explicit_device_id, false)
+    };
 
     let flavor = args
         .get("flavor")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-
-    let dart_define_file = args
-        .get("dartDefineFromFile")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -446,15 +601,15 @@ pub fn resolve_and_enrich_launch_or_attach(
 
     let executable = resolve_sdk_executable(&project_root, project_kind, custom_sdk_path);
 
-    Some(ResolvedAdapterTarget {
+    Ok(Some(ResolvedAdapterTarget {
         project_root,
         project_kind,
         executable,
         is_test,
         mode,
         device_id,
-        device_notice,
-    })
+        notices,
+    }))
 }
 
 /// Inspects outgoing adapter events to capture VM Service / DevTools URIs,
@@ -579,6 +734,32 @@ mod tests {
         }
     }
 
+    fn sample_devices() -> Vec<FlutterDevice> {
+        vec![
+            FlutterDevice {
+                id: "chrome".into(),
+                name: "Chrome".into(),
+                target_platform: "web-javascript".into(),
+                emulator: false,
+                sdk: "Google Chrome".into(),
+            },
+            FlutterDevice {
+                id: "iphone-wifi-1".into(),
+                name: "iPhone (wireless)".into(),
+                target_platform: "ios".into(),
+                emulator: false,
+                sdk: "iOS 18".into(),
+            },
+            FlutterDevice {
+                id: "macos".into(),
+                name: "macOS".into(),
+                target_platform: "darwin".into(),
+                emulator: false,
+                sdk: "macOS 15".into(),
+            },
+        ]
+    }
+
     #[test]
     fn maps_flutter_mode_profile_and_release_into_tool_args_and_no_debug() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -596,6 +777,7 @@ mod tests {
         });
         let resolved_p =
             resolve_and_enrich_launch_or_attach(&mut profile_req, &cache, dir.path(), None)
+                .expect("ok")
                 .expect("profile");
         assert_eq!(resolved_p.mode, "profile");
         assert_eq!(profile_req["arguments"]["toolArgs"], json!(["--profile"]));
@@ -612,6 +794,7 @@ mod tests {
         });
         let resolved_r =
             resolve_and_enrich_launch_or_attach(&mut release_req, &cache, dir.path(), None)
+                .expect("ok")
                 .expect("release");
         assert_eq!(resolved_r.mode, "release");
         assert_eq!(release_req["arguments"]["toolArgs"], json!(["--release"]));
@@ -634,10 +817,11 @@ mod tests {
             }
         });
 
-        let resolved =
-            resolve_and_enrich_launch_or_attach(&mut req, &cache, dir.path(), None).expect("ok");
+        let resolved = resolve_and_enrich_launch_or_attach(&mut req, &cache, dir.path(), None)
+            .expect("ok")
+            .expect("resolved");
         assert_eq!(resolved.device_id.as_deref(), Some("macos"));
-        assert_eq!(resolved.device_notice, None);
+        assert!(resolved.notices.is_empty());
         assert_eq!(req["arguments"]["toolArgs"], json!(["-d", "macos"]));
     }
 
@@ -657,11 +841,11 @@ mod tests {
                     "program": "lib/main.dart"
                 }
             });
-            let resolved =
-                resolve_and_enrich_launch_or_attach(&mut req, &cache, dir.path(), None)
-                    .expect("resolved");
+            let resolved = resolve_and_enrich_launch_or_attach(&mut req, &cache, dir.path(), None)
+                .expect("ok")
+                .expect("resolved");
             assert_eq!(resolved.device_id.as_deref(), Some("macos"));
-            assert_eq!(resolved.device_notice, None);
+            assert!(resolved.notices.is_empty());
             assert_eq!(req["arguments"]["toolArgs"], json!(["-d", "macos"]));
         }
     }
@@ -683,10 +867,11 @@ mod tests {
             }
         });
 
-        let resolved =
-            resolve_and_enrich_launch_or_attach(&mut req, &cache, dir.path(), None).expect("ok");
+        let resolved = resolve_and_enrich_launch_or_attach(&mut req, &cache, dir.path(), None)
+            .expect("ok")
+            .expect("resolved");
         assert_eq!(resolved.device_id.as_deref(), Some("chrome"));
-        assert_eq!(resolved.device_notice, None);
+        assert!(resolved.notices.is_empty());
         assert_eq!(req["arguments"]["toolArgs"], json!(["-d", "chrome"]));
     }
 
@@ -694,31 +879,7 @@ mod tests {
     fn auto_selects_platform_compatible_device_by_priority_and_respects_enabled_platforms() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cache = DiskCache::with_root(dir.path().join(".cache"));
-
-        let devices = vec![
-            FlutterDevice {
-                id: "chrome".into(),
-                name: "Chrome".into(),
-                target_platform: "web-javascript".into(),
-                emulator: false,
-                sdk: "Google Chrome".into(),
-            },
-            FlutterDevice {
-                id: "iphone-wifi-1".into(),
-                name: "iPhone (wireless)".into(),
-                target_platform: "ios".into(),
-                emulator: false,
-                sdk: "iOS 18".into(),
-            },
-            FlutterDevice {
-                id: "macos".into(),
-                name: "macOS".into(),
-                target_platform: "darwin".into(),
-                emulator: false,
-                sdk: "macOS 15".into(),
-            },
-        ];
-        cache.save_devices(&devices);
+        cache.save_devices(&sample_devices());
 
         // Project with `macos/` enabled -> Tier 2 (macos) beats Tier 3 (wireless) & Tier 4 (chrome)
         let desktop_proj = dir.path().join("desktop_app");
@@ -734,10 +895,11 @@ mod tests {
                 "program": "lib/main.dart"
             }
         });
-        let resolved =
-            resolve_and_enrich_launch_or_attach(&mut req, &cache, &desktop_proj, None).expect("ok");
+        let resolved = resolve_and_enrich_launch_or_attach(&mut req, &cache, &desktop_proj, None)
+            .expect("ok")
+            .expect("resolved");
         assert_eq!(resolved.device_id.as_deref(), Some("macos"));
-        assert!(resolved.device_notice.is_some());
+        assert!(!resolved.notices.is_empty());
         assert_eq!(req["arguments"]["toolArgs"], json!(["-d", "macos"]));
 
         // Mobile-only project (`ios/` + `android/`, NO `macos/`) must NOT pick `macos`
@@ -756,9 +918,10 @@ mod tests {
         });
         let mobile_resolved =
             resolve_and_enrich_launch_or_attach(&mut mobile_req, &cache, &mobile_proj, None)
-                .expect("ok");
+                .expect("ok")
+                .expect("resolved");
         assert_eq!(mobile_resolved.device_id.as_deref(), Some("iphone-wifi-1"));
-        assert!(mobile_resolved.device_notice.is_some());
+        assert!(!mobile_resolved.notices.is_empty());
         assert_eq!(
             mobile_req["arguments"]["toolArgs"],
             json!(["-d", "iphone-wifi-1"])
@@ -801,7 +964,7 @@ mod tests {
     }
 
     #[test]
-    fn resolves_monorepo_subpackage_and_test_flag() {
+    fn resolves_monorepo_subpackage_rebases_program_and_sets_test_flag() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cache = DiskCache::with_root(dir.path().join(".cache"));
 
@@ -826,10 +989,161 @@ mod tests {
         });
 
         let resolved = resolve_and_enrich_launch_or_attach(&mut req, &cache, dir.path(), None)
+            .expect("ok")
             .expect("resolved");
         assert_eq!(resolved.project_root, subpkg);
         assert_eq!(resolved.project_kind, ProjectKind::Dart);
         assert!(resolved.is_test);
+        // Must rebase `program` relative to the resolved subpackage root!
+        assert_eq!(req["arguments"]["program"], json!("test/math_test.dart"));
+    }
+
+    #[test]
+    fn plugin_root_launch_redirects_to_example_and_respects_macos_selection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = DiskCache::with_root(dir.path().join(".cache"));
+        cache.save_devices(&sample_devices());
+
+        let plugin = dir.path().join("my_plugin");
+        let example = plugin.join("example");
+        fs::create_dir_all(plugin.join("ios")).unwrap();
+        fs::create_dir_all(plugin.join("android")).unwrap();
+        fs::create_dir_all(example.join("lib")).unwrap();
+        fs::create_dir_all(example.join("macos")).unwrap();
+        fs::create_dir_all(example.join("ios")).unwrap();
+        fs::write(
+            plugin.join("pubspec.yaml"),
+            "name: my_plugin\nflutter:\n  plugin:\n    platforms:\n      ios:\n        pluginClass: MyPlugin\n",
+        )
+        .unwrap();
+        fs::write(
+            example.join("pubspec.yaml"),
+            "name: my_plugin_example\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        )
+        .unwrap();
+        fs::write(example.join("lib/main.dart"), "void main() {}").unwrap();
+
+        // User selected `macos` via CodeLens in `example/lib/main.dart`
+        cache.set_selected_device(&example, "macos");
+
+        // Zed launches with default_cwd = plugin root, no cwd, program = "lib/main.dart"
+        let mut req = json!({
+            "seq": 2,
+            "type": "request",
+            "command": "launch",
+            "arguments": {
+                "program": "lib/main.dart"
+            }
+        });
+
+        let resolved = resolve_and_enrich_launch_or_attach(&mut req, &cache, &plugin, None)
+            .expect("must succeed")
+            .expect("resolved");
+        assert_eq!(resolved.project_root, example);
+        assert_eq!(req["arguments"]["program"], json!("lib/main.dart"));
+        assert_eq!(resolved.device_id.as_deref(), Some("macos"));
+        assert_eq!(req["arguments"]["toolArgs"], json!(["-d", "macos"]));
+        assert!(
+            resolved.notices.iter().any(|n| n.contains("Redirected")),
+            "Expected redirect notice, got {:?}",
+            resolved.notices
+        );
+        assert!(
+            resolved.notices.iter().all(|n| !n.contains("wireless")),
+            "Must NEVER auto-select wireless iPhone when macOS is selected!"
+        );
+    }
+
+    #[test]
+    fn resolves_relative_cwd_multi_app_ambiguity_pure_dart_cli_and_tool_script() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = DiskCache::with_root(dir.path().join(".cache"));
+        cache.save_devices(&sample_devices());
+
+        // Multi-app Monorepo
+        let repo = dir.path().join("monorepo");
+        let mobile = repo.join("apps/mobile");
+        let admin = repo.join("apps/admin");
+        fs::create_dir_all(mobile.join("lib")).unwrap();
+        fs::create_dir_all(mobile.join("macos")).unwrap();
+        fs::create_dir_all(admin.join("lib")).unwrap();
+        fs::create_dir_all(admin.join("web")).unwrap();
+        fs::write(
+            mobile.join("pubspec.yaml"),
+            "name: mobile\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        )
+        .unwrap();
+        fs::write(mobile.join("lib/main.dart"), "void main() {}").unwrap();
+        fs::write(
+            admin.join("pubspec.yaml"),
+            "name: admin\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        )
+        .unwrap();
+        fs::write(admin.join("lib/main.dart"), "void main() {}").unwrap();
+
+        // 1. Ambiguous launch at monorepo root without cwd/program -> clear error listing both apps
+        let mut ambig_req = json!({
+            "seq": 2,
+            "type": "request",
+            "command": "launch",
+            "arguments": {}
+        });
+        let err = resolve_and_enrich_launch_or_attach(&mut ambig_req, &cache, &repo, None)
+            .expect_err("must error on ambiguity");
+        assert!(err.contains("apps/mobile"));
+        assert!(err.contains("apps/admin"));
+
+        // 2. Relative `cwd: "apps/mobile"` resolves cleanly against default_cwd
+        let mut rel_cwd_req = json!({
+            "seq": 3,
+            "type": "request",
+            "command": "launch",
+            "arguments": {
+                "cwd": "apps/mobile",
+                "program": "lib/main.dart"
+            }
+        });
+        let resolved_rel = resolve_and_enrich_launch_or_attach(&mut rel_cwd_req, &cache, &repo, None)
+            .expect("ok")
+            .expect("resolved");
+        assert_eq!(resolved_rel.project_root, mobile);
+        assert_eq!(rel_cwd_req["arguments"]["program"], json!("lib/main.dart"));
+
+        // 3. Explicit subapp `program: "apps/mobile/lib/main.dart"` switches cwd AND rebases program
+        let mut sub_prog_req = json!({
+            "seq": 4,
+            "type": "request",
+            "command": "launch",
+            "arguments": {
+                "program": "apps/mobile/lib/main.dart"
+            }
+        });
+        let resolved_sub =
+            resolve_and_enrich_launch_or_attach(&mut sub_prog_req, &cache, &repo, None)
+                .expect("ok")
+                .expect("resolved");
+        assert_eq!(resolved_sub.project_root, mobile);
+        assert_eq!(sub_prog_req["arguments"]["program"], json!("lib/main.dart"));
+
+        // 4. `tool/gen.dart` inside Flutter app runs as pure Dart without Flutter device
+        fs::create_dir_all(mobile.join("tool")).unwrap();
+        fs::write(mobile.join("tool/gen.dart"), "import 'dart:io';\nvoid main() {}\n").unwrap();
+        let mut tool_req = json!({
+            "seq": 5,
+            "type": "request",
+            "command": "launch",
+            "arguments": {
+                "cwd": "apps/mobile",
+                "program": "tool/gen.dart"
+            }
+        });
+        let resolved_tool =
+            resolve_and_enrich_launch_or_attach(&mut tool_req, &cache, &repo, None)
+                .expect("ok")
+                .expect("resolved");
+        assert_eq!(resolved_tool.project_kind, ProjectKind::Dart);
+        assert!(resolved_tool.device_id.is_none());
+        assert!(tool_req["arguments"].get("toolArgs").is_none());
     }
 
     #[test]
@@ -858,6 +1172,7 @@ mod tests {
             }
         });
         let _ = resolve_and_enrich_launch_or_attach(&mut req, &cache, dir.path(), None)
+            .expect("ok")
             .expect("launch");
         assert_eq!(req["arguments"]["debugSdkLibraries"], json!(false));
         assert_eq!(
@@ -877,6 +1192,7 @@ mod tests {
             }
         });
         let _ = resolve_and_enrich_launch_or_attach(&mut custom_req, &cache, dir.path(), None)
+            .expect("ok")
             .expect("custom launch");
         assert_eq!(custom_req["arguments"]["debugSdkLibraries"], json!(true));
         assert_eq!(

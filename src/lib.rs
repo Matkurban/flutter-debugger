@@ -128,17 +128,13 @@ impl zed::Extension for FlutterDebuggerExtension {
         let payload = match config.request {
             DebugRequest::Launch(launch) => {
                 let mut map = serde_json::Map::new();
-                let program = if launch.program.is_empty() {
-                    "lib/main.dart".to_string()
-                } else {
-                    launch.program
-                };
-                let is_test = looks_like_test_target(&program);
-
                 map.insert("request".to_string(), serde_json::json!("launch"));
-                map.insert("program".to_string(), serde_json::json!(program));
-                if is_test {
-                    map.insert("isTest".to_string(), serde_json::json!(true));
+                if !launch.program.trim().is_empty() {
+                    let is_test = looks_like_test_target(&launch.program);
+                    map.insert("program".to_string(), serde_json::json!(launch.program));
+                    if is_test {
+                        map.insert("isTest".to_string(), serde_json::json!(true));
+                    }
                 }
                 if let Some(cwd) = launch.cwd {
                     map.insert("cwd".to_string(), serde_json::json!(cwd));
@@ -213,10 +209,10 @@ impl zed::Extension for FlutterDebuggerExtension {
             (subcommand == "test", &build_task.args[1..])
         };
 
-        let mut program = if is_test_subcmd {
-            "test".to_string()
+        let mut program: Option<String> = if is_test_subcmd {
+            Some("test".to_string())
         } else {
-            "lib/main.dart".to_string()
+            None
         };
         let mut device_id: Option<String> = None;
         let mut flavor: Option<String> = None;
@@ -238,7 +234,7 @@ impl zed::Extension for FlutterDebuggerExtension {
                 }
                 "-t" | "--target" => {
                     if let Some(target) = iter.next() {
-                        program = target.clone();
+                        program = Some(target.clone());
                     }
                 }
                 "-d" | "--device-id" | "--device" => {
@@ -278,7 +274,7 @@ impl zed::Extension for FlutterDebuggerExtension {
                     );
                 }
                 value if !value.starts_with('-') && value.ends_with(".dart") => {
-                    program = value.to_string();
+                    program = Some(value.to_string());
                 }
                 other => {
                     tool_args.push(other.to_string());
@@ -286,11 +282,16 @@ impl zed::Extension for FlutterDebuggerExtension {
             }
         }
 
-        let is_test = is_test_subcmd || looks_like_test_target(&program);
+        let is_test = is_test_subcmd
+            || program
+                .as_deref()
+                .is_some_and(looks_like_test_target);
 
         let mut map = serde_json::Map::new();
         map.insert("request".to_string(), serde_json::json!("launch"));
-        map.insert("program".to_string(), serde_json::json!(program));
+        if let Some(prog) = program {
+            map.insert("program".to_string(), serde_json::json!(prog));
+        }
         map.insert("flutterMode".to_string(), serde_json::json!(flutter_mode));
         if is_test {
             map.insert("isTest".to_string(), serde_json::json!(true));

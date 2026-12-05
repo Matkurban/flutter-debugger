@@ -8,8 +8,8 @@ pub mod session;
 
 pub use console_color::colorize_dap_output;
 pub use dart_uri::{
-    clean_relative_segments, format_zed_file_uri, resolve_dart_uri_to_local_path,
-    rewrite_dart_output_paths,
+    clean_relative_segments, find_workspace_package_config, format_zed_file_uri,
+    list_package_config_roots, resolve_dart_uri_to_local_path, rewrite_dart_output_paths,
 };
 pub use ipc::{DebugLibraryScope, ExceptionPauseMode, IpcRequest, IpcResponse};
 pub use overlay::{OverlayState, ServiceOverlay};

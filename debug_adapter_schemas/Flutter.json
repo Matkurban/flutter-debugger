@@ -11,8 +11,7 @@
     },
     "program": {
       "type": "string",
-      "default": "lib/main.dart",
-      "description": "Path to the Dart entry point or test file (e.g. lib/main.dart, test/widget_test.dart, or $ZED_RELATIVE_FILE)."
+      "description": "Path to the Dart entry point or test file (e.g. lib/main.dart, bin/my_cli.dart, test/widget_test.dart, or $ZED_RELATIVE_FILE). If omitted, auto-detects the entry point and redirects Flutter plugins/workspaces to their runnable example/ or sub-app."
     },
     "isTest": {
       "type": "boolean",
@@ -21,7 +20,7 @@
     },
     "cwd": {
       "type": "string",
-      "description": "Working directory of the Flutter or Dart project containing pubspec.yaml (Monorepo subpackages are auto-resolved from program)."
+      "description": "Working directory of the Flutter or Dart project containing pubspec.yaml (supports both relative paths from the workspace root and absolute paths; Monorepo subpackages and plugin example/ directories are auto-resolved)."
     },
     "deviceId": {
       "type": "string",

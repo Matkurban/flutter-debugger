@@ -106,6 +106,23 @@ pub fn select_best_session<'a>(
         {
             return Some(found);
         }
+
+        // Ancestor match (e.g. plugin root -> `<plugin>/example`, or workspace root -> `<ws>/apps/...`).
+        let pref_path = Path::new(&normalized);
+        let example_dir = pref_path.join("example");
+        let example_key = normalize_project_key(&example_dir);
+        if let Some(found) = sessions
+            .iter()
+            .find(|s| normalize_project_key(Path::new(&s.project_root)) == example_key)
+        {
+            return Some(found);
+        }
+        if let Some(found) = sessions.iter().find(|s| {
+            let s_key = normalize_project_key(Path::new(&s.project_root));
+            Path::new(&s_key).starts_with(pref_path)
+        }) {
+            return Some(found);
+        }
     }
 
     sessions.first()
@@ -254,5 +271,53 @@ mod tests {
 
         let picked = select_best_session(&list, None, Some("/workspace/app_one")).expect("pick");
         assert_eq!(picked.session_id, "s-older");
+    }
+
+    #[test]
+    fn select_best_session_prefers_plugin_example_or_descendant_for_ancestor_project() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let plugin_root = dir.path().join("my_plugin");
+        let example_root = plugin_root.join("example");
+        let other_root = dir.path().join("other_app");
+        fs::create_dir_all(&example_root).expect("mkdir example");
+        fs::create_dir_all(&other_root).expect("mkdir other");
+
+        let alive_pid = std::process::id();
+        let sessions = vec![
+            ActiveSessionRecord {
+                session_id: "s-other".into(),
+                project_root: normalize_project_key(&other_root),
+                device_id: Some("chrome".into()),
+                mode: "debug".into(),
+                pid: alive_pid,
+                ipc_port: 41002,
+                vm_service_uri: None,
+                devtools_uri: None,
+                started_at: 2000,
+                is_test: false,
+                kind: "dap".into(),
+            },
+            ActiveSessionRecord {
+                session_id: "s-example".into(),
+                project_root: normalize_project_key(&example_root),
+                device_id: Some("macos".into()),
+                mode: "debug".into(),
+                pid: alive_pid,
+                ipc_port: 41001,
+                vm_service_uri: None,
+                devtools_uri: None,
+                started_at: 1000,
+                is_test: false,
+                kind: "dap".into(),
+            },
+        ];
+
+        let picked = select_best_session(
+            &sessions,
+            None,
+            Some(&plugin_root.to_string_lossy()),
+        )
+        .expect("picked example session");
+        assert_eq!(picked.session_id, "s-example");
     }
 }

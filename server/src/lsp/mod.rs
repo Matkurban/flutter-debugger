@@ -33,12 +33,16 @@ use tower_lsp_server::ls_types::{
 };
 use tower_lsp_server::{Client, LanguageServer, LspService, Server};
 
-use crate::cache::{DiskCache, FlutterDevice, is_fresh, now_unix};
+use crate::cache::{
+    DiskCache, FlutterDevice, is_device_compatible_with_platforms, is_fresh, now_unix,
+    resolve_canonical_device_key,
+};
 use crate::daemon::FlutterDaemonManager;
-use crate::debug_config::ensure_zed_debug_config;
+use crate::debug_config::ensure_zed_debug_config_for_root;
 use crate::devtools::resolve_or_start_devtools_url;
 use crate::ipc::{
-    IpcRequest, ServiceOverlay, list_active_sessions, read_session_record, send_ipc_request,
+    IpcRequest, ServiceOverlay, find_related_sessions_for_project, list_active_sessions,
+    read_related_session_record, send_ipc_to_related_session, send_ipc_to_session,
 };
 use crate::lsp::colors::{build_color_presentations, find_dart_colors};
 use crate::lsp::dart_file::{
@@ -62,7 +66,10 @@ use crate::lsp::state::{
     uri_to_file_path,
 };
 use crate::lsp::test_runner::{TestFilter, TestRunStore, run_tests_streaming};
-use crate::project::{ProjectInfo, ProjectKind, find_project_for_path};
+use crate::project::{
+    ProjectInfo, ProjectKind, detect_enabled_platforms, discover_workspace_projects,
+    find_project_for_path, find_workspace_root, strip_prefix_normalized,
+};
 use crate::runner::{AllowedCommand, CommandRunner, extract_error_summary};
 
 /// Standard LSP `workspace/inlayHint/refresh` request.
@@ -198,7 +205,7 @@ impl FlutterLspBackend {
         project: &ProjectInfo,
         devices: &[FlutterDevice],
     ) -> Option<String> {
-        let selected_id = self.cache.get_selected_device(&project.root)?;
+        let selected_id = self.cache.get_selected_device_with_fallback(&project.root)?;
         if let Some(dev) = devices.iter().find(|d| d.id == selected_id) {
             Some(dev.display_label())
         } else {
@@ -824,6 +831,7 @@ impl FlutterLspBackend {
         let Some(root) = self.resolve_project_root_for_uri(uri) else {
             return;
         };
+        let canonical_root = resolve_canonical_device_key(&root);
 
         let mut devices = self.devices.read().await.clone();
         if devices.len() <= 1
@@ -842,7 +850,7 @@ impl FlutterLspBackend {
             ))
             .await;
             let prior = devices.clone();
-            self.maybe_scan_devices_in_background(root.clone(), true)
+            self.maybe_scan_devices_in_background(canonical_root.clone(), true)
                 .await;
             let scanned = self.devices.read().await.clone();
             devices = if scanned.len() >= prior.len() {
@@ -865,12 +873,33 @@ impl FlutterLspBackend {
             return;
         }
 
-        if devices.len() == 1 {
-            let only_device = &devices[0];
-            self.cache.set_selected_device(&root, &only_device.id);
+        let enabled_platforms = detect_enabled_platforms(&canonical_root);
+        let compatible: Vec<FlutterDevice> = devices
+            .iter()
+            .filter(|d| is_device_compatible_with_platforms(d, &enabled_platforms))
+            .cloned()
+            .collect();
+        let (cycle_list, platform_note) = if !compatible.is_empty() {
+            (compatible, None)
+        } else {
+            (
+                devices,
+                (!enabled_platforms.is_empty()).then(|| {
+                    format!(
+                        " (no online device matches enabled platforms: {})",
+                        enabled_platforms.join(", ")
+                    )
+                }),
+            )
+        };
+
+        if cycle_list.len() == 1 {
+            let only_device = &cycle_list[0];
+            self.cache.set_selected_device(&canonical_root, &only_device.id);
             let _ = self.client.send_request::<CodeLensRefresh>(()).await;
+            let suffix = platform_note.unwrap_or_default();
             let msg = format!(
-                "Only 1 Flutter device available: {}. Start an emulator or connect another device to switch.",
+                "Only 1 compatible Flutter device available: {}{suffix}. Start an emulator or connect another device to switch.",
                 only_device.display_label()
             );
             self.log_info(&msg).await;
@@ -878,24 +907,25 @@ impl FlutterLspBackend {
             return;
         }
 
-        let current = self.cache.get_selected_device(&root);
+        let current = self.cache.get_selected_device_with_fallback(&canonical_root);
         let next_idx = match current
             .as_deref()
-            .and_then(|id| devices.iter().position(|d| d.id == id))
+            .and_then(|id| cycle_list.iter().position(|d| d.id == id))
         {
-            Some(idx) => (idx + 1) % devices.len(),
+            Some(idx) => (idx + 1) % cycle_list.len(),
             None => 0,
         };
 
-        let next_device = &devices[next_idx];
-        self.cache.set_selected_device(&root, &next_device.id);
+        let next_device = &cycle_list[next_idx];
+        self.cache.set_selected_device(&canonical_root, &next_device.id);
 
         let _ = self.client.send_request::<CodeLensRefresh>(()).await;
+        let suffix = platform_note.unwrap_or_default();
         let msg = format!(
-            "Flutter target device set to: {} ({}/{})",
+            "Flutter target device set to: {} ({}/{}){suffix}",
             next_device.display_label(),
             next_idx + 1,
-            devices.len()
+            cycle_list.len()
         );
         self.log_info(&msg).await;
         self.client.show_message(MessageType::INFO, msg).await;
@@ -906,11 +936,14 @@ impl FlutterLspBackend {
             let _ = self.client.send_request::<CodeLensRefresh>(()).await;
             return;
         };
+        let workspace_roots = self.workspace_roots.read().await.clone();
 
         self.log_info(format!("Stopping active Flutter session for `{}`", root.display()))
             .await;
 
-        let ipc_res = send_ipc_request(&self.cache, &root, &IpcRequest::Stop).await;
+        let ipc_res =
+            send_ipc_to_related_session(&self.cache, &root, &workspace_roots, &IpcRequest::Stop)
+                .await;
         // Always refresh CodeLens immediately on all paths
         let _ = self.client.send_request::<CodeLensRefresh>(()).await;
 
@@ -951,8 +984,16 @@ impl FlutterLspBackend {
         let Some(root) = self.resolve_project_root_for_uri(uri) else {
             return;
         };
+        let workspace_roots = self.workspace_roots.read().await.clone();
 
-        match send_ipc_request(&self.cache, &root, &IpcRequest::ToggleOverlay { overlay }).await {
+        match send_ipc_to_related_session(
+            &self.cache,
+            &root,
+            &workspace_roots,
+            &IpcRequest::ToggleOverlay { overlay },
+        )
+        .await
+        {
             Some(resp) if resp.ok => {
                 self.client
                     .show_message(MessageType::INFO, resp.message)
@@ -978,6 +1019,7 @@ impl FlutterLspBackend {
         let Some(root) = self.resolve_project_root_for_uri(uri) else {
             return;
         };
+        let workspace_roots = self.workspace_roots.read().await.clone();
 
         let req = if full_restart {
             IpcRequest::HotRestart
@@ -994,7 +1036,7 @@ impl FlutterLspBackend {
             ProgressHandle::begin(self.client.clone(), title, Some("Reloading...".to_string()))
                 .await;
 
-        match send_ipc_request(&self.cache, &root, &req).await {
+        match send_ipc_to_related_session(&self.cache, &root, &workspace_roots, &req).await {
             Some(resp) => {
                 progress.end(Some(resp.message)).await;
             }
@@ -1008,17 +1050,24 @@ impl FlutterLspBackend {
         let Some(root) = self.resolve_project_root_for_uri(uri) else {
             return;
         };
+        let workspace_roots = self.workspace_roots.read().await.clone();
         let custom_sdk = self.config.read().await.flutter_sdk_path.clone();
 
-        let (dt, vm) = if let Some(session) = read_session_record(&self.cache, &root) {
-            (session.devtools_uri, session.vm_service_uri)
-        } else {
-            (None, None)
-        };
+        let (session_root, dt, vm) =
+            if let Some(session) = read_related_session_record(&self.cache, &root, &workspace_roots)
+            {
+                (
+                    PathBuf::from(session.project_root),
+                    session.devtools_uri,
+                    session.vm_service_uri,
+                )
+            } else {
+                (root.clone(), None, None)
+            };
 
         let target = resolve_or_start_devtools_url(
             &self.cache,
-            &root,
+            &session_root,
             dt.as_deref(),
             vm.as_deref(),
             None,
@@ -1076,17 +1125,25 @@ impl FlutterLspBackend {
         let Some(path) = uri_to_file_path(uri) else {
             return;
         };
-        let Some(project) = find_project_for_path(&path) else {
+        let workspace_roots = self.workspace_roots.read().await.clone();
+        let config_root = workspace_roots
+            .iter()
+            .find(|ws| strip_prefix_normalized(&path, ws).is_some())
+            .cloned()
+            .or_else(|| find_workspace_root(&path))
+            .or_else(|| find_project_for_path(&path).map(|p| p.root));
+
+        let Some(config_root) = config_root else {
             self.client
                 .show_message(
                     MessageType::WARNING,
-                    "No pubspec.yaml found for this file.".to_string(),
+                    "No Dart/Flutter project or workspace found for this file.".to_string(),
                 )
                 .await;
             return;
         };
 
-        match ensure_zed_debug_config(&project) {
+        match ensure_zed_debug_config_for_root(&config_root) {
             Ok((config_path, created)) => {
                 self.open_local_file_in_editor(&config_path).await;
                 let msg = if created {
@@ -1111,9 +1168,11 @@ impl FlutterLspBackend {
         let Some(root) = self.resolve_project_root_for_uri(uri) else {
             return;
         };
-        if let Some(resp) = send_ipc_request(
+        let workspace_roots = self.workspace_roots.read().await.clone();
+        if let Some(resp) = send_ipc_to_related_session(
             &self.cache,
             &root,
+            &workspace_roots,
             &IpcRequest::Screenshot { output_path: None },
         )
         .await
@@ -1130,7 +1189,7 @@ impl FlutterLspBackend {
         let Some(project) = find_project_for_path(&root) else {
             return;
         };
-        let device_id = self.cache.get_selected_device(&project.root);
+        let device_id = self.cache.get_selected_device_with_fallback(&project.root);
         let output_path = project
             .root
             .join(format!("flutter_screenshot_{}.png", now_unix()));
@@ -1389,7 +1448,7 @@ impl LanguageServer for FlutterLspBackend {
             }
         }
         for dir in lock_dirs {
-            self.reanalyze_open_pubspecs_in_dir(&dir).await;
+            self.reanalyze_open_pubspecs_under(&dir).await;
         }
         for root in ignore_roots {
             self.reanalyze_open_pubspecs_under(&root).await;
@@ -1547,11 +1606,15 @@ impl LanguageServer for FlutterLspBackend {
             return;
         };
 
-        // Only schedule debounced reload when there is actually an active debug session
-        let Some(session) = read_session_record(&self.cache, &root) else {
-            return;
-        };
-        if session.mode != "debug" {
+        // Only schedule debounced reload when there is at least one related active debug session
+        // (exact project, plugin -> example/, or monorepo path dependency consumer).
+        let workspace_roots = self.workspace_roots.read().await.clone();
+        let related_debug_sessions: Vec<_> =
+            find_related_sessions_for_project(&self.cache, &root, &workspace_roots)
+                .into_iter()
+                .filter(|s| s.mode == "debug")
+                .collect();
+        if related_debug_sessions.is_empty() {
             return;
         }
 
@@ -1578,14 +1641,15 @@ impl LanguageServer for FlutterLspBackend {
             )
             .await;
 
-            match send_ipc_request(&cache, &root, &IpcRequest::HotReload).await {
-                Some(resp) => {
-                    progress.end(Some(resp.message)).await;
-                }
-                None => {
-                    progress.end(None).await;
+            let mut last_message: Option<String> = None;
+            for session in &related_debug_sessions {
+                if let Some(resp) =
+                    send_ipc_to_session(&cache, session, &IpcRequest::HotReload).await
+                {
+                    last_message = Some(resp.message);
                 }
             }
+            progress.end(last_message).await;
         });
     }
 
@@ -1929,7 +1993,9 @@ impl LanguageServer for FlutterLspBackend {
                 };
                 let devices = self.devices.read().await;
                 let selected_label = self.selected_device_label_sync(&project, &devices);
-                let active_session = read_session_record(&self.cache, &project.root);
+                let workspace_roots = self.workspace_roots.read().await.clone();
+                let active_session =
+                    read_related_session_record(&self.cache, &project.root, &workspace_roots);
                 let test_results = self.test_results.get_file_results(&uri);
                 Ok(Some(build_dart_code_lenses(
                     &uri,
@@ -2386,44 +2452,16 @@ fn merge_unique_devices(primary: &[FlutterDevice], secondary: &[FlutterDevice]) 
 
 fn discover_flutter_projects_in_roots(roots: &[PathBuf]) -> Vec<ProjectInfo> {
     let mut projects: Vec<ProjectInfo> = Vec::new();
-    let mut seen_roots: Vec<PathBuf> = Vec::new();
-
-    let mut check_dir = |dir: &Path| {
-        if let Some(proj) = find_project_for_path(dir)
-            && !seen_roots.contains(&proj.root)
-        {
-            seen_roots.push(proj.root.clone());
-            projects.push(proj);
-        }
-    };
+    let mut seen_roots: HashSet<PathBuf> = HashSet::new();
 
     for root in roots {
-        check_dir(root);
-        let Ok(entries) = std::fs::read_dir(root) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if name_str.starts_with('.') || name_str == "build" || name_str == "target" {
-                continue;
-            }
-            if path.join("pubspec.yaml").is_file() {
-                check_dir(&path);
-                continue;
-            }
-            // Check 1 deeper level for monorepos (`apps/<app>/pubspec.yaml`, `packages/<pkg>/pubspec.yaml`)
-            if let Ok(sub_entries) = std::fs::read_dir(&path) {
-                for sub in sub_entries.flatten() {
-                    let sub_path = sub.path();
-                    if sub_path.is_dir() && sub_path.join("pubspec.yaml").is_file() {
-                        check_dir(&sub_path);
-                    }
-                }
+        for proj in discover_workspace_projects(root) {
+            let canon = proj
+                .root
+                .canonicalize()
+                .unwrap_or_else(|_| proj.root.clone());
+            if seen_roots.insert(canon) {
+                projects.push(proj);
             }
         }
     }

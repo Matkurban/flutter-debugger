@@ -129,22 +129,32 @@ pub async fn run_dap_proxy() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
 
-            let resolved = resolve_and_enrich_launch_or_attach(
+            let resolved = match resolve_and_enrich_launch_or_attach(
                 &mut msg,
                 &cache,
                 &default_cwd,
                 custom_sdk.as_deref(),
-            );
+            ) {
+                Ok(r) => r,
+                Err(err_msg) => {
+                    let proxy_seq = state.lock().await.allocate_proxy_seq();
+                    let resp =
+                        build_proxy_response(proxy_seq, req_seq, &command, false, Some(&err_msg));
+                    let mut out = zed_stdout.lock().await;
+                    let _ = write_dap_message(&mut *out, &resp).await;
+                    break;
+                }
+            };
             state.lock().await.sync_from_zed_request(&msg);
 
-            let (proj_root, executable, is_test, mode, device_id, device_notice) = match resolved {
+            let (proj_root, executable, is_test, mode, device_id, notices) = match resolved {
                 Some(r) => (
                     r.project_root,
                     r.executable,
                     r.is_test,
                     r.mode,
                     r.device_id,
-                    r.device_notice,
+                    r.notices,
                 ),
                 None => (
                     default_cwd.clone(),
@@ -152,7 +162,7 @@ pub async fn run_dap_proxy() -> Result<(), Box<dyn std::error::Error>> {
                     false,
                     "debug".to_string(),
                     None,
-                    None,
+                    Vec::new(),
                 ),
             };
 
@@ -299,7 +309,7 @@ pub async fn run_dap_proxy() -> Result<(), Box<dyn std::error::Error>> {
 
             child_spawned = true;
 
-            if let Some(notice) = device_notice {
+            for notice in notices {
                 let proxy_seq = state.lock().await.allocate_proxy_seq();
                 let raw_notice = format!("[flutter-debugger] {notice}\n");
                 let colored_notice =

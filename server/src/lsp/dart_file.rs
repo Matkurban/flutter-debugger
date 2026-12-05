@@ -16,6 +16,9 @@ pub use crate::lsp::dart_parser::DartTestEntry;
 pub enum DartFileRole {
     #[default]
     AppOrScript,
+    /// Pure Dart tooling/CLI script inside a Flutter project (e.g. `tool/*.dart`, `bin/*.dart`
+    /// without `package:flutter/` imports) that does not require a Flutter target device.
+    PureDartScript,
     UnitOrWidgetTest,
     IntegrationTest,
     TestHelper,
@@ -85,6 +88,12 @@ pub fn classify_dart_file_role(
         } else {
             DartFileRole::UnitOrWidgetTest
         };
+    }
+
+    if let Some(root) = project_root
+        && crate::project::is_pure_dart_script_path(file_path, root, Some(content))
+    {
+        return DartFileRole::PureDartScript;
     }
 
     DartFileRole::AppOrScript
@@ -225,7 +234,7 @@ pub fn build_dart_code_lenses(
                 ));
             }
         }
-        DartFileRole::TestHelper => {}
+        DartFileRole::TestHelper | DartFileRole::PureDartScript => {}
         DartFileRole::AppOrScript => {
             if let Some(line) = parsed.main_line {
                 let range = Range {
@@ -387,6 +396,33 @@ void main() {
                 "Run Test (PASS 42ms)",
                 "Run Test (FAIL)"
             ]
+        );
+    }
+
+    #[test]
+    fn pure_dart_tool_script_in_flutter_project_has_no_device_codelens() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tool_file = dir.path().join("tool").join("gen.dart");
+        std::fs::create_dir_all(tool_file.parent().unwrap()).expect("mkdir tool");
+        let code = "import 'dart:io';\nvoid main() {\n  print('gen');\n}\n";
+        std::fs::write(&tool_file, code).expect("write tool/gen.dart");
+
+        let role = classify_dart_file_role(&tool_file, Some(dir.path()), code);
+        assert_eq!(role, DartFileRole::PureDartScript);
+
+        let parsed = parse_dart_file(code, role);
+        let uri: Uri = "file:///tmp/app/tool/gen.dart".parse().expect("uri");
+        let lenses = build_dart_code_lenses(
+            &uri,
+            &parsed,
+            ProjectKind::Flutter,
+            Some("macOS [darwin]"),
+            None,
+            &HashMap::new(),
+        );
+        assert!(
+            lenses.is_empty(),
+            "tool/gen.dart must not receive Device: CodeLens, got {lenses:?}"
         );
     }
 }

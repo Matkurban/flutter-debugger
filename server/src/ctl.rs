@@ -13,8 +13,8 @@ use tokio::net::TcpListener;
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::cache::{
-    DiskCache, FlutterDevice, extract_device_flag_from_args, normalize_project_key, now_unix,
-    resolve_effective_device,
+    DiskCache, FlutterDevice, extract_device_flag_from_args, is_device_compatible_with_platforms,
+    normalize_project_key, now_unix, resolve_canonical_device_key, resolve_effective_device,
 };
 use crate::dap::open_url_in_browser;
 use crate::debug_config::run_init_zed;
@@ -26,7 +26,11 @@ use crate::ipc::{
     remove_session_record_by_id, send_ipc_to_session, write_session_record,
 };
 use crate::process_util::{build_command, terminate_child_tree};
-use crate::project::{ProjectInfo, ProjectKind, find_project_for_path, resolve_sdk_executable};
+use crate::project::{
+    ProjectInfo, ProjectKind, RunnableTargetResolution, detect_enabled_platforms,
+    find_project_for_path, is_pure_dart_script_path, primary_entrypoint, resolve_runnable_targets,
+    resolve_sdk_executable, strip_prefix_normalized,
+};
 use crate::runner::strip_ansi_codes;
 use crate::vm_service::VmServiceClient;
 
@@ -418,23 +422,30 @@ async fn fetch_devices_live(root: &Path) -> Result<Vec<FlutterDevice>, String> {
 
 async fn cmd_devices(args: &[String]) -> Result<(), String> {
     let root = resolve_project_root(parse_project_flag(args).as_deref());
+    let canonical_root = resolve_canonical_device_key(&root);
     let cache = DiskCache::default_location();
-    let selected = cache.get_selected_device(&root);
-    let devices = fetch_devices_live(&root).await?;
+    let selected = cache.get_selected_device_with_fallback(&canonical_root);
+    let devices = fetch_devices_live(&canonical_root).await?;
 
     if devices.is_empty() {
         println!("No connected Flutter devices found.");
         return Ok(());
     }
 
+    let enabled_platforms = detect_enabled_platforms(&canonical_root);
     for (idx, dev) in devices.iter().enumerate() {
         let marker = if selected.as_deref() == Some(dev.id.as_str()) {
             "*"
         } else {
             " "
         };
+        let compat_note = if is_device_compatible_with_platforms(dev, &enabled_platforms) {
+            ""
+        } else {
+            " [unsupported]"
+        };
         println!(
-            "{marker} [{}] {} ({}) - {}",
+            "{marker} [{}] {} ({}) - {}{compat_note}",
             idx + 1,
             dev.name,
             dev.id,
@@ -447,34 +458,54 @@ async fn cmd_devices(args: &[String]) -> Result<(), String> {
 async fn cmd_select_device(args: &[String]) -> Result<(), String> {
     let project_flag = parse_project_flag(args);
     let root = resolve_project_root(project_flag.as_deref());
+    let canonical_root = resolve_canonical_device_key(&root);
     let cache = DiskCache::default_location();
 
     let positional = first_positional_arg(args);
     if let Some(id) = positional {
-        cache.set_selected_device(&root, id);
-        println!("Selected Flutter device `{id}` for {}", root.display());
+        cache.set_selected_device(&canonical_root, id);
+        println!(
+            "Selected Flutter device `{id}` for {}",
+            canonical_root.display()
+        );
         return Ok(());
     }
 
-    let devices = fetch_devices_live(&root).await?;
+    let mut devices = fetch_devices_live(&canonical_root).await?;
     if devices.is_empty() {
         return Err("No Flutter devices found. Connect a device or launch an emulator.".to_string());
     }
 
-    let current = cache.get_selected_device(&root);
-    println!("Select target Flutter device for {}:", root.display());
+    let enabled_platforms = detect_enabled_platforms(&canonical_root);
+    devices.sort_by_key(|d| !is_device_compatible_with_platforms(d, &enabled_platforms));
+
+    let current = cache.get_selected_device_with_fallback(&canonical_root);
+    println!(
+        "Select target Flutter device for {}:",
+        canonical_root.display()
+    );
     for (idx, dev) in devices.iter().enumerate() {
         let marker = if current.as_deref() == Some(dev.id.as_str()) {
             " (current)"
         } else {
             ""
         };
-        println!("  {}) {} [{}]{marker}", idx + 1, dev.display_label(), dev.id);
+        let compat_note = if is_device_compatible_with_platforms(dev, &enabled_platforms) {
+            ""
+        } else {
+            " [unsupported]"
+        };
+        println!(
+            "  {}) {} [{}]{compat_note}{marker}",
+            idx + 1,
+            dev.display_label(),
+            dev.id
+        );
     }
 
     let chosen_idx = prompt_number("Enter number (or q to cancel): ", devices.len())?;
     let dev = &devices[chosen_idx];
-    cache.set_selected_device(&root, &dev.id);
+    cache.set_selected_device(&canonical_root, &dev.id);
     println!("Selected device: {} ({})", dev.display_label(), dev.id);
     Ok(())
 }
@@ -531,7 +562,7 @@ async fn cmd_launch_emulator(args: &[String]) -> Result<(), String> {
 struct ParsedRunArgs {
     project_flag: Option<PathBuf>,
     mode: String,
-    target: String,
+    target: Option<String>,
     flavor: Option<String>,
     dart_define_from_file: Option<String>,
     device_flag: Option<String>,
@@ -553,8 +584,7 @@ fn parse_run_args(args: &[String]) -> ParsedRunArgs {
         mode: parse_flag_value(ctl_args, "--mode", Some("-m"))
             .unwrap_or_else(|| "debug".to_string())
             .to_ascii_lowercase(),
-        target: parse_flag_value(ctl_args, "--target", Some("-t"))
-            .unwrap_or_else(|| "lib/main.dart".into()),
+        target: parse_flag_value(ctl_args, "--target", Some("-t")),
         flavor: parse_flag_value(ctl_args, "--flavor", None),
         dart_define_from_file: parse_flag_value(ctl_args, "--dart-define-from-file", None),
         device_flag: parse_flag_value(ctl_args, "--device", Some("-d")),
@@ -562,29 +592,159 @@ fn parse_run_args(args: &[String]) -> ParsedRunArgs {
     }
 }
 
+fn resolve_ctl_run_target(
+    base_dir: &Path,
+    target: Option<&str>,
+) -> Result<(ProjectInfo, ProjectKind, String, Option<String>), String> {
+    if let Some(t) = target.map(str::trim).filter(|s| !s.is_empty()) {
+        let abs_t = if Path::new(t).is_absolute() {
+            flutter_debugger_protocol::clean_relative_segments(Path::new(t))
+        } else {
+            flutter_debugger_protocol::clean_relative_segments(&base_dir.join(t))
+        };
+        if abs_t.exists()
+            && let Some(project) = find_project_for_path(&abs_t)
+        {
+            let rebased = strip_prefix_normalized(&abs_t, &project.root)
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| t.to_string());
+            let effective_kind = if project.kind == ProjectKind::Flutter
+                && is_pure_dart_script_path(&abs_t, &project.root, None)
+            {
+                ProjectKind::Dart
+            } else {
+                project.kind
+            };
+            return Ok((project, effective_kind, rebased, None));
+        }
+    }
+
+    match resolve_runnable_targets(base_dir) {
+        RunnableTargetResolution::Unique {
+            project,
+            redirected,
+        } => {
+            let entry = target
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .filter(|t| project.root.join(t).exists())
+                .or_else(|| primary_entrypoint(&project))
+                .unwrap_or_else(|| "lib/main.dart".to_string());
+
+            let notice = if redirected {
+                let rel_dir = strip_prefix_normalized(&project.root, base_dir)
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| project.root.display().to_string());
+                Some(format!(
+                    "Redirected run from `{}` to `{rel_dir}/` ({entry}).",
+                    base_dir.display()
+                ))
+            } else {
+                None
+            };
+
+            let effective_kind = if project.kind == ProjectKind::Flutter
+                && is_pure_dart_script_path(&project.root.join(&entry), &project.root, None)
+            {
+                ProjectKind::Dart
+            } else {
+                project.kind
+            };
+
+            Ok((project, effective_kind, entry, notice))
+        }
+        RunnableTargetResolution::Ambiguous { candidates } => {
+            let list: Vec<String> = candidates
+                .iter()
+                .map(|c| {
+                    let rel = strip_prefix_normalized(&c.root, base_dir)
+                        .map(|r| r.to_string_lossy().replace('\\', "/"))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| c.root.display().to_string());
+                    format!("  --project {rel}  ({:?})", c.role)
+                })
+                .collect();
+            Err(format!(
+                "Multiple runnable apps found under `{}`. Specify one with `--project <path>`:\n{}",
+                base_dir.display(),
+                list.join("\n")
+            ))
+        }
+        RunnableTargetResolution::None { base_project } => {
+            if let Some(proj) = base_project {
+                Err(format!(
+                    "`{}` is a {:?} library package with no runnable entrypoint (no `example/` app or `bin/` executable).",
+                    proj.root.display(),
+                    proj.role
+                ))
+            } else {
+                Err(format!(
+                    "No runnable Dart/Flutter project found in or under `{}`.",
+                    base_dir.display()
+                ))
+            }
+        }
+    }
+}
+
 async fn cmd_run(args: &[String]) -> Result<(), String> {
     let parsed = parse_run_args(args);
-    let project = resolve_project_info(parsed.project_flag.as_deref())?;
-    if project.kind != ProjectKind::Flutter {
-        return Err("`ctl run` is only supported for Flutter projects.".to_string());
+    let base_dir = parsed
+        .project_flag
+        .clone()
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let (project, effective_kind, target, redirect_notice) =
+        resolve_ctl_run_target(&base_dir, parsed.target.as_deref())?;
+
+    if let Some(notice) = redirect_notice {
+        println!("\x1b[33m[Flutter]\x1b[0m {notice}");
+    }
+
+    if effective_kind == ProjectKind::Dart {
+        let custom_sdk = std::env::var("FLUTTER_SDK_PATH").ok();
+        let dart_exe = resolve_sdk_executable(&project.root, ProjectKind::Dart, custom_sdk.as_deref());
+        let mut dart_args = vec!["run".to_string(), target.clone()];
+        dart_args.extend(parsed.extra_args);
+        println!(
+            "\x1b[1;36m[Dart]\x1b[0m Running \x1b[1m{target}\x1b[0m in {}...",
+            project.root.display()
+        );
+        let status = build_command(&dart_exe, &dart_args, &project.root)
+            .status()
+            .await
+            .map_err(|e| format!("Failed to spawn `{dart_exe}`: {e}"))?;
+        if status.success() {
+            return Ok(());
+        }
+        return Err(format!(
+            "dart run exited with status {}",
+            status.code().unwrap_or(-1)
+        ));
     }
 
     let mode = parsed.mode;
-    let target = parsed.target;
     let flavor = parsed.flavor;
     let dart_define_from_file = parsed.dart_define_from_file;
     let cache = DiskCache::default_location();
     let extra_args = parsed.extra_args;
-    let (device_id, pass_device_flag) = if let Some(extra_dev) = extract_device_flag_from_args(&extra_args) {
-        (Some(extra_dev), false)
-    } else if let Some(resolved_dev) = resolve_effective_device(&cache, &project.root, parsed.device_flag.as_deref()) {
-        if let Some(notice) = resolved_dev.auto_selected_notice {
-            println!("\x1b[33m[Flutter]\x1b[0m {notice}");
-        }
-        (Some(resolved_dev.id), true)
-    } else {
-        (None, false)
-    };
+    let (device_id, pass_device_flag) =
+        if let Some(extra_dev) = extract_device_flag_from_args(&extra_args) {
+            (Some(extra_dev), false)
+        } else if let Some(resolved_dev) =
+            resolve_effective_device(&cache, &project.root, parsed.device_flag.as_deref())
+        {
+            if let Some(notice) = resolved_dev.auto_selected_notice {
+                println!("\x1b[33m[Flutter]\x1b[0m {notice}");
+            }
+            (Some(resolved_dev.id), true)
+        } else {
+            (None, false)
+        };
 
     let mode_flag = match mode.as_str() {
         "profile" => "--profile",
@@ -1712,7 +1872,7 @@ mod tests {
         let parsed = parse_run_args(&args);
         assert_eq!(parsed.project_flag, Some(PathBuf::from("/tmp/app")));
         assert_eq!(parsed.mode, "profile");
-        assert_eq!(parsed.target, "lib/main.dart");
+        assert_eq!(parsed.target, None);
         assert_eq!(parsed.device_flag, None);
         assert_eq!(
             parsed.extra_args,
@@ -1726,6 +1886,67 @@ mod tests {
                 "--dart-define=FOO=1",
             ]
         );
+    }
+
+    #[test]
+    fn ctl_run_target_redirects_plugin_to_example_supports_dart_cli_and_shares_canonical_device_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = DiskCache::with_root(dir.path().join(".cache"));
+
+        // 1. Flutter plugin -> redirects to example/ and shares canonical device key
+        let plugin = dir.path().join("my_plugin");
+        let example = plugin.join("example");
+        fs::create_dir_all(plugin.join("ios")).unwrap();
+        fs::create_dir_all(example.join("lib")).unwrap();
+        fs::create_dir_all(example.join("macos")).unwrap();
+        fs::write(
+            plugin.join("pubspec.yaml"),
+            "name: my_plugin\nflutter:\n  plugin:\n    platforms:\n      ios:\n        pluginClass: MyPlugin\n",
+        )
+        .unwrap();
+        fs::write(
+            example.join("pubspec.yaml"),
+            "name: my_plugin_example\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        )
+        .unwrap();
+        fs::write(example.join("lib/main.dart"), "void main() {}").unwrap();
+
+        let (proj, kind, target, notice) =
+            resolve_ctl_run_target(&plugin, None).expect("redirected");
+        assert_eq!(proj.root, example);
+        assert_eq!(kind, ProjectKind::Flutter);
+        assert_eq!(target, "lib/main.dart");
+        assert!(notice.is_some());
+
+        // Selecting device at plugin root writes to canonical example key, readable from example
+        let canonical = resolve_canonical_device_key(&plugin);
+        assert_eq!(canonical, example);
+        cache.set_selected_device(&canonical, "macos");
+        assert_eq!(
+            cache.get_selected_device(&example).as_deref(),
+            Some("macos")
+        );
+        assert_eq!(
+            cache.get_selected_device_with_fallback(&plugin).as_deref(),
+            Some("macos")
+        );
+
+        // 2. Pure Dart CLI (`bin/<pkg>.dart`)
+        let cli = dir.path().join("my_cli");
+        fs::create_dir_all(cli.join("bin")).unwrap();
+        fs::write(
+            cli.join("pubspec.yaml"),
+            "name: my_cli\nenvironment:\n  sdk: ^3.7.0\n",
+        )
+        .unwrap();
+        fs::write(cli.join("bin/my_cli.dart"), "void main() {}").unwrap();
+
+        let (cli_proj, cli_kind, cli_target, cli_notice) =
+            resolve_ctl_run_target(&cli, None).expect("dart cli");
+        assert_eq!(cli_proj.root, cli);
+        assert_eq!(cli_kind, ProjectKind::Dart);
+        assert_eq!(cli_target, "bin/my_cli.dart");
+        assert!(cli_notice.is_none());
     }
 
     #[test]

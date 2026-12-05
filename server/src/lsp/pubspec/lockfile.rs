@@ -48,15 +48,70 @@ pub fn parse_pubspec_lock(content: &str) -> HashMap<String, String> {
 }
 
 /// Reads and parses the sibling `pubspec.lock` next to a `pubspec.yaml` file if it exists.
+///
+/// For Dart 3.5+ Pub Workspaces where member packages declare `resolution: workspace`
+/// and share a workspace-root `pubspec.lock`, automatically walks upward to locate the
+/// enclosing workspace root's `pubspec.lock`.
 pub async fn load_sibling_lockfile(pubspec_path: &Path) -> HashMap<String, String> {
     let Some(parent) = pubspec_path.parent() else {
         return HashMap::new();
     };
     let lock_path = parent.join("pubspec.lock");
-    match tokio::fs::read_to_string(&lock_path).await {
-        Ok(content) => parse_pubspec_lock(&content),
-        Err(_) => HashMap::new(),
+    if let Ok(content) = tokio::fs::read_to_string(&lock_path).await {
+        return parse_pubspec_lock(&content);
     }
+
+    let is_workspace_member = {
+        let sibling_pubspec = parent.join("pubspec.yaml");
+        tokio::fs::read_to_string(&sibling_pubspec)
+            .await
+            .ok()
+            .is_some_and(|raw| has_resolution_workspace(&raw))
+    };
+
+    for ancestor in parent.ancestors().skip(1).take(6) {
+        let ancestor_lock = ancestor.join("pubspec.lock");
+        if !ancestor_lock.is_file() {
+            continue;
+        }
+        let ancestor_is_ws = tokio::fs::read_to_string(ancestor.join("pubspec.yaml"))
+            .await
+            .ok()
+            .is_some_and(|raw| has_top_level_workspace_section(&raw));
+        if (is_workspace_member || ancestor_is_ws)
+            && let Ok(content) = tokio::fs::read_to_string(&ancestor_lock).await
+        {
+            return parse_pubspec_lock(&content);
+        }
+    }
+
+    HashMap::new()
+}
+
+fn has_resolution_workspace(content: &str) -> bool {
+    content.lines().any(|line| {
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        if indent != 0 {
+            return false;
+        }
+        let cleaned = line.split('#').next().unwrap_or_default().trim();
+        if let Some((k, v)) = cleaned.split_once(':') {
+            k.trim() == "resolution" && v.trim().trim_matches(|c| c == '"' || c == '\'') == "workspace"
+        } else {
+            false
+        }
+    })
+}
+
+fn has_top_level_workspace_section(content: &str) -> bool {
+    content.lines().any(|line| {
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        if indent != 0 {
+            return false;
+        }
+        let cleaned = line.split('#').next().unwrap_or_default().trim();
+        cleaned == "workspace:" || cleaned.starts_with("workspace:")
+    })
 }
 
 #[cfg(test)]
@@ -83,5 +138,34 @@ sdks:
         assert_eq!(map.get("dio").map(String::as_str), Some("5.7.0"));
         assert_eq!(map.get("intl").map(String::as_str), Some("0.19.0"));
         assert!(!map.contains_key("dart"));
+    }
+
+    #[tokio::test]
+    async fn loads_ancestor_workspace_lockfile_for_pub_workspace_member() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws_root = dir.path().join("ws");
+        let pkg_dir = ws_root.join("packages").join("core");
+        std::fs::create_dir_all(&pkg_dir).expect("mkdir core");
+
+        std::fs::write(
+            ws_root.join("pubspec.yaml"),
+            "name: _\npublish_to: none\nenvironment:\n  sdk: ^3.7.0\nworkspace:\n  - packages/core\n",
+        )
+        .expect("write ws pubspec");
+        std::fs::write(
+            ws_root.join("pubspec.lock"),
+            "packages:\n  http:\n    version: \"1.3.0\"\n",
+        )
+        .expect("write ws lockfile");
+
+        let member_pubspec = pkg_dir.join("pubspec.yaml");
+        std::fs::write(
+            &member_pubspec,
+            "name: core\nresolution: workspace\ndependencies:\n  http: ^1.3.0\n",
+        )
+        .expect("write member pubspec");
+
+        let locked = load_sibling_lockfile(&member_pubspec).await;
+        assert_eq!(locked.get("http").map(String::as_str), Some("1.3.0"));
     }
 }

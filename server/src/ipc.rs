@@ -64,9 +64,124 @@ pub fn find_sessions_for_project(
         .collect()
 }
 
-/// Returns the newest live session for `project_root` (or globally if `project_root` is `None`).
+/// Finds all live active sessions related to `file_project_root`, ordered by priority:
+/// 1. Exact match (`session.project_root == file_project_root`).
+/// 2. Ancestor match (`file_project_root` is an ancestor of `session.project_root`, e.g.,
+///    editing `my_plugin/lib/*.dart` while `my_plugin/example` is running).
+/// 3. Monorepo / Federated Plugin path dependency match (an active session references
+///    `file_project_root` via its `pubspec.yaml` / `pubspec_overrides.yaml` `path:` dependency
+///    or `.dart_tool/package_config.json`, including workspace-root `package_config.json`).
+pub fn find_related_sessions_for_project(
+    cache: &DiskCache,
+    file_project_root: &Path,
+    _workspace_roots: &[PathBuf],
+) -> Vec<ActiveSessionRecord> {
+    let all = list_active_sessions(cache);
+    if all.is_empty() {
+        return Vec::new();
+    }
+
+    let file_key = normalize_project_key(file_project_root);
+    let file_key_path = Path::new(&file_key);
+    let mut matched: Vec<ActiveSessionRecord> = Vec::new();
+    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // Tier 1: Exact match
+    for rec in &all {
+        if normalize_project_key(Path::new(&rec.project_root)) == file_key
+            && seen_ids.insert(rec.session_id.clone())
+        {
+            matched.push(rec.clone());
+        }
+    }
+
+    // Tier 2: Ancestor match (e.g. plugin root -> `example/` or workspace root -> sub-app)
+    let example_key = normalize_project_key(&file_key_path.join("example"));
+    for rec in &all {
+        if normalize_project_key(Path::new(&rec.project_root)) == example_key
+            && seen_ids.insert(rec.session_id.clone())
+        {
+            matched.push(rec.clone());
+        }
+    }
+    for rec in &all {
+        let rec_key = normalize_project_key(Path::new(&rec.project_root));
+        if Path::new(&rec_key).starts_with(file_key_path)
+            && seen_ids.insert(rec.session_id.clone())
+        {
+            matched.push(rec.clone());
+        }
+    }
+
+    // Tier 3: Monorepo path dependency match (`package_config.json` or `pubspec.yaml` `path:`)
+    for rec in &all {
+        if seen_ids.contains(&rec.session_id) {
+            continue;
+        }
+        let session_root = Path::new(&rec.project_root);
+        if session_references_package(session_root, &file_key)
+            && seen_ids.insert(rec.session_id.clone())
+        {
+            matched.push(rec.clone());
+        }
+    }
+
+    matched
+}
+
+fn session_references_package(session_root: &Path, target_pkg_key: &str) -> bool {
+    // 1. Check `.dart_tool/package_config.json` (walks up to Pub Workspace root if needed)
+    for pkg_root in flutter_debugger_protocol::list_package_config_roots(session_root) {
+        if normalize_project_key(&pkg_root) == target_pkg_key {
+            return true;
+        }
+    }
+
+    // 2. Check `path:` entries in `pubspec.yaml` and `pubspec_overrides.yaml`
+    for file_name in ["pubspec.yaml", "pubspec_overrides.yaml"] {
+        let Ok(content) = fs::read_to_string(session_root.join(file_name)) else {
+            continue;
+        };
+        for raw_line in content.lines() {
+            let trimmed = raw_line.trim();
+            if let Some(rest) = trimmed.strip_prefix("path:") {
+                let rel = rest
+                    .split('#')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .trim_matches(|c| c == '"' || c == '\'');
+                if !rel.is_empty() {
+                    let candidate = flutter_debugger_protocol::clean_relative_segments(
+                        &session_root.join(rel),
+                    );
+                    if normalize_project_key(&candidate) == target_pkg_key {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    false
+}
+
+/// Returns the newest live session for `project_root` (exact match).
+#[allow(dead_code)]
 pub fn read_session_record(cache: &DiskCache, project_root: &Path) -> Option<ActiveSessionRecord> {
     find_sessions_for_project(cache, project_root)
+        .into_iter()
+        .next()
+}
+
+/// Returns the highest-priority live session related to `file_project_root`
+/// (exact -> plugin/example ancestor -> monorepo path dependency).
+pub fn read_related_session_record(
+    cache: &DiskCache,
+    file_project_root: &Path,
+    workspace_roots: &[PathBuf],
+) -> Option<ActiveSessionRecord> {
+    find_related_sessions_for_project(cache, file_project_root, workspace_roots)
         .into_iter()
         .next()
 }
@@ -78,7 +193,7 @@ pub fn find_latest_session(
     project_root: Option<&Path>,
 ) -> Option<ActiveSessionRecord> {
     match project_root {
-        Some(root) => read_session_record(cache, root),
+        Some(root) => read_related_session_record(cache, root, &[]),
         None => list_active_sessions(cache).into_iter().next(),
     }
 }
@@ -117,13 +232,31 @@ pub async fn send_ipc_to_session(
     }
 }
 
-/// Sends an IPC command to the newest live session for `project_root`.
+/// Sends an IPC command to the newest live session for `project_root` (exact match).
+#[allow(dead_code)]
 pub async fn send_ipc_request(
     cache: &DiskCache,
     project_root: &Path,
     request: &IpcRequest,
 ) -> Option<IpcResponse> {
     let sessions = find_sessions_for_project(cache, project_root);
+    for record in sessions {
+        if let Some(resp) = send_ipc_to_session(cache, &record, request).await {
+            return Some(resp);
+        }
+    }
+    None
+}
+
+/// Sends an IPC command to the highest-priority live session related to `file_project_root`
+/// (exact -> plugin/example ancestor -> monorepo path dependency).
+pub async fn send_ipc_to_related_session(
+    cache: &DiskCache,
+    file_project_root: &Path,
+    workspace_roots: &[PathBuf],
+    request: &IpcRequest,
+) -> Option<IpcResponse> {
+    let sessions = find_related_sessions_for_project(cache, file_project_root, workspace_roots);
     for record in sessions {
         if let Some(resp) = send_ipc_to_session(cache, &record, request).await {
             return Some(resp);
@@ -261,5 +394,72 @@ mod tests {
             Some(ServiceOverlay::OversizedImages)
         );
         assert_eq!(ServiceOverlay::parse("unknown"), None);
+    }
+
+    #[test]
+    fn finds_related_sessions_for_plugin_root_and_monorepo_path_dependencies() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = DiskCache::with_root(dir.path().join(".cache"));
+        let alive_pid = std::process::id();
+
+        // 1. Plugin root -> `example/` active session
+        let plugin_root = dir.path().join("my_plugin");
+        let example_root = plugin_root.join("example");
+        fs::create_dir_all(&example_root).expect("mkdir example");
+
+        // 2. Monorepo `apps/mobile` depending on `packages/core` via `path:`
+        let mobile_app = dir.path().join("apps").join("mobile");
+        let core_pkg = dir.path().join("packages").join("core");
+        fs::create_dir_all(&mobile_app).expect("mkdir mobile");
+        fs::create_dir_all(&core_pkg).expect("mkdir core");
+        fs::write(
+            mobile_app.join("pubspec.yaml"),
+            "name: mobile\ndependencies:\n  core:\n    path: ../../packages/core\n",
+        )
+        .expect("write mobile pubspec");
+
+        write_session_record(
+            &cache,
+            &ActiveSessionRecord {
+                session_id: "sess-example".into(),
+                project_root: normalize_project_key(&example_root),
+                device_id: Some("macos".into()),
+                mode: "debug".into(),
+                pid: alive_pid,
+                ipc_port: 41010,
+                vm_service_uri: None,
+                devtools_uri: None,
+                started_at: 100,
+                is_test: false,
+                kind: "dap".into(),
+            },
+        )
+        .unwrap();
+
+        write_session_record(
+            &cache,
+            &ActiveSessionRecord {
+                session_id: "sess-mobile".into(),
+                project_root: normalize_project_key(&mobile_app),
+                device_id: Some("macos".into()),
+                mode: "debug".into(),
+                pid: alive_pid,
+                ipc_port: 41011,
+                vm_service_uri: None,
+                devtools_uri: None,
+                started_at: 200,
+                is_test: false,
+                kind: "dap".into(),
+            },
+        )
+        .unwrap();
+
+        let plugin_sessions = find_related_sessions_for_project(&cache, &plugin_root, &[]);
+        assert_eq!(plugin_sessions.len(), 1);
+        assert_eq!(plugin_sessions[0].session_id, "sess-example");
+
+        let core_sessions = find_related_sessions_for_project(&cache, &core_pkg, &[]);
+        assert_eq!(core_sessions.len(), 1);
+        assert_eq!(core_sessions[0].session_id, "sess-mobile");
     }
 }
