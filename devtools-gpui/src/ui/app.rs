@@ -116,7 +116,7 @@ impl RootView {
                     if let Some(ref page_str) = focus_cmd.page
                         && let Some(page) = DevToolsPage::parse(page_str)
                     {
-                        this.active_page = page;
+                        this.switch_tab(page, window, cx);
                     }
                     if let Some(ref vm_uri) = focus_cmd.vm_uri {
                         let _ = this.cmd_tx.try_send(BackendCommand::ConnectDirectVmUri {
@@ -285,7 +285,7 @@ impl RootView {
                     layout_node,
                     details_subtree,
                 );
-                self.active_page = DevToolsPage::Inspector;
+                self.switch_tab(DevToolsPage::Inspector, window, cx);
                 if self.overlays.inspector
                     && self.inspector.auto_jump_to_source
                     && let Some(loc) = self.inspector.resolve_jump_location(&selected_node)
@@ -327,8 +327,14 @@ impl RootView {
         }
     }
 
-    pub fn switch_tab(&mut self, page: DevToolsPage, cx: &mut Context<Self>) {
+    pub fn switch_tab(
+        &mut self,
+        page: DevToolsPage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.active_page = page;
+        self.focus_handle.focus(window, cx);
         if page == DevToolsPage::Inspector && self.inspector.root.is_none() {
             self.send_cmd(BackendCommand::RefreshWidgetTree);
         }
@@ -378,29 +384,26 @@ impl Render for RootView {
             .flex_col()
             .bg(DevToolsTheme::bg_main())
             .text_color(DevToolsTheme::text_primary())
-            .on_action(cx.listener(|this, _: &SwitchTabInspector, _, cx| {
-                this.switch_tab(DevToolsPage::Inspector, cx);
+            .on_action(cx.listener(|this, _: &SwitchTabInspector, window, cx| {
+                this.switch_tab(DevToolsPage::Inspector, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &SwitchTabNetwork, _, cx| {
-                this.switch_tab(DevToolsPage::Network, cx);
+            .on_action(cx.listener(|this, _: &SwitchTabNetwork, window, cx| {
+                this.switch_tab(DevToolsPage::Network, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &SwitchTabLogging, _, cx| {
-                this.switch_tab(DevToolsPage::Logging, cx);
+            .on_action(cx.listener(|this, _: &SwitchTabLogging, window, cx| {
+                this.switch_tab(DevToolsPage::Logging, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &SwitchTabPerformance, _, cx| {
-                this.switch_tab(DevToolsPage::Performance, cx);
+            .on_action(cx.listener(|this, _: &SwitchTabPerformance, window, cx| {
+                this.switch_tab(DevToolsPage::Performance, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &SwitchTabMemory, _, cx| {
-                this.switch_tab(DevToolsPage::Memory, cx);
+            .on_action(cx.listener(|this, _: &SwitchTabMemory, window, cx| {
+                this.switch_tab(DevToolsPage::Memory, window, cx);
             }))
             .on_action(cx.listener(|this, _: &HotReloadAction, _, _| {
                 this.send_cmd(BackendCommand::HotReload);
             }))
             .on_action(cx.listener(|this, _: &HotRestartAction, _, _| {
                 this.send_cmd(BackendCommand::HotRestart);
-            }))
-            .on_action(cx.listener(|_, _: &CloseWindowAction, window, _| {
-                window.remove_window();
             }))
             .child(render_topbar(self, window, cx))
             .child(

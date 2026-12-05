@@ -118,8 +118,8 @@ pub fn render_topbar(
                                         .text_color(DevToolsTheme::text_primary())
                                 })
                         })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.switch_tab(page, cx);
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.switch_tab(page, window, cx);
                         }))
                         .child(Icon::new(page.icon_name()).xsmall())
                         .child(

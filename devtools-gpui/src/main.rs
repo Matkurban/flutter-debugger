@@ -106,6 +106,19 @@ fn main() {
                 cx.quit();
             });
 
+            cx.on_action(|_: &CloseWindowAction, cx| {
+                if let Some(window) = cx
+                    .active_window()
+                    .or_else(|| cx.windows().into_iter().next())
+                {
+                    cx.defer(move |cx| {
+                        let _ = window.update(cx, |_, window, _| {
+                            window.remove_window();
+                        });
+                    });
+                }
+            });
+
             cx.bind_keys([
                 KeyBinding::new("cmd-1", SwitchTabInspector, None),
                 KeyBinding::new("cmd-2", SwitchTabNetwork, None),
