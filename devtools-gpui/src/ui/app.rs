@@ -36,6 +36,8 @@ actions!(
         SwitchTabMemory,
         HotReloadAction,
         HotRestartAction,
+        CloseWindowAction,
+        QuitAction,
     ]
 );
 
@@ -109,6 +111,7 @@ impl RootView {
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(focus_cmd) = single_instance_rx.recv().await {
                 let cont = this.update_in(cx, |this, window, cx| {
+                    cx.activate(true);
                     window.activate_window();
                     if let Some(ref page_str) = focus_cmd.page
                         && let Some(page) = DevToolsPage::parse(page_str)
@@ -395,6 +398,9 @@ impl Render for RootView {
             }))
             .on_action(cx.listener(|this, _: &HotRestartAction, _, _| {
                 this.send_cmd(BackendCommand::HotRestart);
+            }))
+            .on_action(cx.listener(|_, _: &CloseWindowAction, window, _| {
+                window.remove_window();
             }))
             .child(render_topbar(self, window, cx))
             .child(
