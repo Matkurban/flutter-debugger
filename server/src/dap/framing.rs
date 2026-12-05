@@ -11,8 +11,9 @@ use crate::cache::{
 use crate::ipc::{DebugLibraryScope, ExceptionPauseMode, OverlayState};
 use crate::project::{
     ProjectKind, RunnableTargetResolution, find_project_for_path, inspect_project_dir,
-    is_pure_dart_script_path, primary_entrypoint, resolve_canonical_runnable_root,
-    resolve_runnable_targets, resolve_sdk_executable, strip_prefix_normalized,
+    is_pure_dart_script_path, primary_entrypoint, rebase_relative_file_path,
+    resolve_canonical_runnable_root, resolve_runnable_targets, resolve_sdk_executable,
+    strip_prefix_normalized,
 };
 
 /// Resolved target info computed lazily when `launch` or `attach` arrives.
@@ -457,23 +458,7 @@ pub fn resolve_and_enrich_launch_or_attach(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|raw_file| {
-            let p = Path::new(raw_file);
-            if p.is_absolute() || project_root.join(p).exists() {
-                raw_file.to_string()
-            } else {
-                let from_raw = flutter_debugger_protocol::clean_relative_segments(&raw_cwd.join(p));
-                if from_raw.exists() {
-                    if let Some(rel) = strip_prefix_normalized(&from_raw, &project_root) {
-                        rel.to_string_lossy().replace('\\', "/")
-                    } else {
-                        from_raw.to_string_lossy().into_owned()
-                    }
-                } else {
-                    raw_file.to_string()
-                }
-            }
-        });
+        .map(|raw_file| rebase_relative_file_path(raw_file, &raw_cwd, &project_root));
     if let Some(ref define_file) = dart_define_file {
         args.insert("dartDefineFromFile".to_string(), json!(define_file));
     }
@@ -724,6 +709,8 @@ mod tests {
     use std::fs;
 
     fn make_flutter_project(dir: &Path, platforms: &[&str]) {
+        fs::create_dir_all(dir.join("lib")).expect("mkdir lib");
+        fs::write(dir.join("lib/main.dart"), "void main() {}").expect("write main.dart");
         fs::write(
             dir.join("pubspec.yaml"),
             "name: demo\nflutter:\n  uses-material-design: true\n",
@@ -1052,6 +1039,44 @@ mod tests {
             resolved.notices.iter().all(|n| !n.contains("wireless")),
             "Must NEVER auto-select wireless iPhone when macOS is selected!"
         );
+    }
+
+    #[test]
+    fn flutter_package_with_uses_material_design_redirects_dap_launch_to_example() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = DiskCache::with_root(dir.path().join(".cache"));
+        cache.save_devices(&sample_devices());
+
+        let pkg = dir.path().join("ui_kit");
+        let example = pkg.join("example");
+        fs::create_dir_all(pkg.join("lib")).unwrap();
+        fs::create_dir_all(example.join("lib")).unwrap();
+        fs::create_dir_all(example.join("macos")).unwrap();
+        fs::write(
+            pkg.join("pubspec.yaml"),
+            "name: ui_kit\ndependencies:\n  flutter:\n    sdk: flutter\nflutter:\n  uses-material-design: true\n",
+        )
+        .unwrap();
+        fs::write(
+            example.join("pubspec.yaml"),
+            "name: ui_kit_example\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        )
+        .unwrap();
+        fs::write(example.join("lib/main.dart"), "void main() {}").unwrap();
+
+        let mut req = json!({
+            "seq": 2,
+            "type": "request",
+            "command": "launch",
+            "arguments": {
+                "program": "lib/main.dart"
+            }
+        });
+        let resolved = resolve_and_enrich_launch_or_attach(&mut req, &cache, &pkg, None)
+            .expect("ok")
+            .expect("resolved");
+        assert_eq!(resolved.project_root, example);
+        assert_eq!(req["arguments"]["program"], json!("lib/main.dart"));
     }
 
     #[test]

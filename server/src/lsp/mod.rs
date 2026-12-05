@@ -35,7 +35,7 @@ use tower_lsp_server::{Client, LanguageServer, LspService, Server};
 
 use crate::cache::{
     DiskCache, FlutterDevice, is_device_compatible_with_platforms, is_fresh, now_unix,
-    resolve_canonical_device_key,
+    resolve_canonical_device_key, resolve_effective_device,
 };
 use crate::daemon::FlutterDaemonManager;
 use crate::debug_config::ensure_zed_debug_config_for_root;
@@ -121,7 +121,7 @@ pub struct FlutterLspBackend {
     saved_pubspec_fingerprints: Arc<DashMap<Uri, Vec<String>>>,
     pubspec_gen_counter: Arc<AtomicU64>,
     device_scan_lock: Arc<Mutex<()>>,
-    reload_debounce: Arc<DashMap<PathBuf, u64>>,
+    reload_debounce: Arc<DashMap<String, u64>>,
     reload_seq: Arc<AtomicU64>,
     watcher_abort: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
     test_results: TestRunStore,
@@ -1128,7 +1128,8 @@ impl FlutterLspBackend {
         let workspace_roots = self.workspace_roots.read().await.clone();
         let config_root = workspace_roots
             .iter()
-            .find(|ws| strip_prefix_normalized(&path, ws).is_some())
+            .filter(|ws| strip_prefix_normalized(&path, ws).is_some())
+            .max_by_key(|ws| ws.components().count())
             .cloned()
             .or_else(|| find_workspace_root(&path))
             .or_else(|| find_project_for_path(&path).map(|p| p.root));
@@ -1618,39 +1619,42 @@ impl LanguageServer for FlutterLspBackend {
             return;
         }
 
-        // Per-project debounce: coalesce rapid saves / format-on-save bursts into 1 Hot Reload
-        let seq = self.reload_seq.fetch_add(1, Ordering::SeqCst);
-        self.reload_debounce.insert(root.clone(), seq);
-
+        // Per-session debounce: coalesce rapid saves / Save All across plugin + example packages
+        // into 1 Hot Reload per active debug session.
         let debounce_ms = cfg.hot_reload_debounce_ms.clamp(50, 2000);
-        let debounce_map = Arc::clone(&self.reload_debounce);
-        let cache = self.cache.clone();
-        let client = self.client.clone();
+        for session in related_debug_sessions {
+            let seq = self.reload_seq.fetch_add(1, Ordering::SeqCst);
+            let session_id = session.session_id.clone();
+            self.reload_debounce.insert(session_id.clone(), seq);
 
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(debounce_ms)).await;
-            let is_latest = debounce_map.get(&root).is_some_and(|v| *v == seq);
-            if !is_latest {
-                return;
-            }
+            let debounce_map = Arc::clone(&self.reload_debounce);
+            let cache = self.cache.clone();
+            let client = self.client.clone();
 
-            let progress = ProgressHandle::begin(
-                client.clone(),
-                "Hot Reload",
-                Some("Reloading...".to_string()),
-            )
-            .await;
-
-            let mut last_message: Option<String> = None;
-            for session in &related_debug_sessions {
-                if let Some(resp) =
-                    send_ipc_to_session(&cache, session, &IpcRequest::HotReload).await
-                {
-                    last_message = Some(resp.message);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(debounce_ms)).await;
+                let is_latest = debounce_map.get(&session_id).is_some_and(|v| *v == seq);
+                if !is_latest {
+                    return;
                 }
-            }
-            progress.end(last_message).await;
-        });
+
+                let progress = ProgressHandle::begin(
+                    client.clone(),
+                    "Hot Reload",
+                    Some("Reloading...".to_string()),
+                )
+                .await;
+
+                match send_ipc_to_session(&cache, &session, &IpcRequest::HotReload).await {
+                    Some(resp) => {
+                        progress.end(Some(resp.message)).await;
+                    }
+                    None => {
+                        progress.end(None).await;
+                    }
+                }
+            });
+        }
     }
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
@@ -2266,11 +2270,9 @@ impl LanguageServer for FlutterLspBackend {
                 if let Some(path) = uri_to_file_path(&uri)
                     && let Some(project) = find_project_for_path(&path)
                 {
-                    let rel = path
-                        .strip_prefix(&project.root)
-                        .unwrap_or(&path)
-                        .to_string_lossy()
-                        .into_owned();
+                    let rel = strip_prefix_normalized(&path, &project.root)
+                        .map(|r| r.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_else(|| path.to_string_lossy().into_owned());
                     let (is_integration, parsed_tests, main_line, source_text) = self
                         .docs
                         .get(&uri)
@@ -2291,7 +2293,7 @@ impl LanguageServer for FlutterLspBackend {
                         .unwrap_or((false, Vec::new(), None, String::new()));
 
                     let device_id = if is_integration && project.kind == ProjectKind::Flutter {
-                        self.cache.get_selected_device(&project.root)
+                        resolve_effective_device(&self.cache, &project.root, None).map(|d| d.id)
                     } else {
                         None
                     };

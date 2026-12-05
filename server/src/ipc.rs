@@ -138,32 +138,65 @@ fn session_references_package(session_root: &Path, target_pkg_key: &str) -> bool
     }
 
     // 2. Check `path:` entries in `pubspec.yaml` and `pubspec_overrides.yaml`
+    // (supports both block YAML `path: ../foo` and inline flow-map `foo: { path: ../foo }`).
     for file_name in ["pubspec.yaml", "pubspec_overrides.yaml"] {
         let Ok(content) = fs::read_to_string(session_root.join(file_name)) else {
             continue;
         };
-        for raw_line in content.lines() {
-            let trimmed = raw_line.trim();
-            if let Some(rest) = trimmed.strip_prefix("path:") {
-                let rel = rest
-                    .split('#')
-                    .next()
-                    .unwrap_or_default()
-                    .trim()
-                    .trim_matches(|c| c == '"' || c == '\'');
-                if !rel.is_empty() {
-                    let candidate = flutter_debugger_protocol::clean_relative_segments(
-                        &session_root.join(rel),
-                    );
-                    if normalize_project_key(&candidate) == target_pkg_key {
-                        return true;
-                    }
-                }
+        for rel in extract_yaml_path_values(&content) {
+            let candidate =
+                flutter_debugger_protocol::clean_relative_segments(&session_root.join(&rel));
+            if normalize_project_key(&candidate) == target_pkg_key {
+                return true;
             }
         }
     }
 
     false
+}
+
+fn extract_yaml_path_values(content: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw_line in content.lines() {
+        let no_comment = raw_line.split('#').next().unwrap_or_default();
+        let trimmed = no_comment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        // Case 1: Block YAML line starting with `path:`
+        if let Some(rest) = trimmed.strip_prefix("path:") {
+            let val = rest.trim().trim_matches(|c| c == '"' || c == '\'');
+            if !val.is_empty() {
+                out.push(val.to_string());
+            }
+            continue;
+        }
+
+        // Case 2: Inline flow-map e.g. `core: { path: ../../packages/core, version: any }`
+        let mut search = trimmed;
+        while let Some(idx) = search.find("path:") {
+            let valid_boundary = idx == 0
+                || search[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_whitespace() || matches!(c, '{' | ','));
+            let after = &search[idx + "path:".len()..];
+            if valid_boundary {
+                let raw_val = after
+                    .split([',', '}'])
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .trim_matches(|c| c == '"' || c == '\'');
+                if !raw_val.is_empty() {
+                    out.push(raw_val.to_string());
+                }
+            }
+            search = after;
+        }
+    }
+    out
 }
 
 /// Returns the newest live session for `project_root` (exact match).
@@ -461,5 +494,39 @@ mod tests {
         let core_sessions = find_related_sessions_for_project(&cache, &core_pkg, &[]);
         assert_eq!(core_sessions.len(), 1);
         assert_eq!(core_sessions[0].session_id, "sess-mobile");
+
+        // 3. Inline flow-map syntax: `core: { path: ../../packages/core }`
+        let flow_app = dir.path().join("apps").join("flow_app");
+        fs::create_dir_all(&flow_app).expect("mkdir flow_app");
+        fs::write(
+            flow_app.join("pubspec.yaml"),
+            "name: flow_app\ndependencies:\n  core: { path: ../../packages/core, version: any }\n",
+        )
+        .expect("write flow_app pubspec");
+        write_session_record(
+            &cache,
+            &ActiveSessionRecord {
+                session_id: "sess-flow".into(),
+                project_root: normalize_project_key(&flow_app),
+                device_id: Some("macos".into()),
+                mode: "debug".into(),
+                pid: alive_pid,
+                ipc_port: 41012,
+                vm_service_uri: None,
+                devtools_uri: None,
+                started_at: 300,
+                is_test: false,
+                kind: "dap".into(),
+            },
+        )
+        .unwrap();
+
+        let core_sessions_after = find_related_sessions_for_project(&cache, &core_pkg, &[]);
+        let ids: Vec<&str> = core_sessions_after
+            .iter()
+            .map(|s| s.session_id.as_str())
+            .collect();
+        assert!(ids.contains(&"sess-flow"));
+        assert!(ids.contains(&"sess-mobile"));
     }
 }

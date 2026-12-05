@@ -80,7 +80,6 @@ struct PubspecMeta {
     is_flutter: bool,
     has_flutter_plugin: bool,
     has_flutter_module: bool,
-    has_uses_material_design: bool,
     resolution_workspace: bool,
     workspace_globs: Vec<String>,
     executables: Vec<(String, String)>,
@@ -219,8 +218,6 @@ fn parse_pubspec_meta(content: &str) -> PubspecMeta {
                         meta.has_flutter_plugin = true;
                     } else if key == "module" {
                         meta.has_flutter_module = true;
-                    } else if key == "uses-material-design" {
-                        meta.has_uses_material_design = true;
                     }
                 }
             }
@@ -267,12 +264,14 @@ fn classify_package_role(
         .iter()
         .any(|d| root.join(d).is_dir());
 
-    if !meta.workspace_globs.is_empty() && !(meta.is_flutter && (has_flutter_main || has_app_platform_dir)) {
+    if !meta.workspace_globs.is_empty()
+        && !(meta.is_flutter && (has_flutter_main || has_app_platform_dir))
+    {
         return PackageRole::PubWorkspaceRoot;
     }
 
     if meta.is_flutter {
-        if has_flutter_main || has_app_platform_dir || meta.has_uses_material_design {
+        if has_flutter_main || has_app_platform_dir {
             PackageRole::FlutterApp
         } else {
             PackageRole::FlutterPackage
@@ -726,8 +725,15 @@ pub fn find_workspace_root(path: &Path) -> Option<PathBuf> {
         path.parent()?
     };
 
+    // Jump to the nearest enclosing package root first so deeply nested source files
+    // (e.g. `packages/my_plugin/example/lib/src/features/auth/login_page.dart`) never
+    // exhaust the ancestor hop limit inside `lib/src/...`.
+    let anchor = find_project_for_path(start)
+        .map(|p| p.root)
+        .unwrap_or_else(|| start.to_path_buf());
+
     let mut found: Option<PathBuf> = None;
-    for ancestor in start.ancestors().take(6) {
+    for ancestor in anchor.ancestors().take(6) {
         if ancestor.join("melos.yaml").is_file() {
             found = Some(ancestor.to_path_buf());
             continue;
@@ -752,13 +758,13 @@ pub fn find_workspace_root(path: &Path) -> Option<PathBuf> {
 /// Resolves runnable target(s) starting from `base_dir`.
 ///
 /// - If `base_dir` is itself runnable (`FlutterApp`, `FlutterModule`, `DartCli`), returns `Unique { redirected: false }`.
-/// - If `base_dir` is a non-runnable root (`FlutterPlugin`, `FlutterPackage`, `DartPackage`,
-///   `PubWorkspaceRoot`, `MonorepoRoot`):
-///   1. Prefers direct `<base_dir>/example` if it is a runnable project.
-///   2. Otherwise collects all runnable sub-projects beneath `base_dir`:
-///      - 1 match -> `Unique { redirected: true }`
-///      - >1 matches -> `Ambiguous { candidates }`
-///      - 0 matches -> `None`
+/// - If `base_dir` is a single-package library/plugin root (`FlutterPlugin`, `FlutterPackage`, `DartPackage`),
+///   prefers direct `<base_dir>/example` when it is runnable.
+/// - If `base_dir` is a `PubWorkspaceRoot` or `MonorepoRoot` (or has no direct runnable `example/`),
+///   collects all runnable sub-projects beneath `base_dir`:
+///   - 1 match -> `Unique { redirected: true }`
+///   - >1 matches -> `Ambiguous { candidates }`
+///   - 0 matches -> `None`
 pub fn resolve_runnable_targets(base_dir: &Path) -> RunnableTargetResolution {
     if let Some(base_proj) = inspect_project_dir(base_dir) {
         if base_proj.role.is_runnable() {
@@ -768,15 +774,21 @@ pub fn resolve_runnable_targets(base_dir: &Path) -> RunnableTargetResolution {
             };
         }
 
-        // Priority 1: direct `<root>/example`
-        let direct_example = base_dir.join("example");
-        if let Some(ex_proj) = inspect_project_dir(&direct_example)
-            && ex_proj.role.is_runnable()
-        {
-            return RunnableTargetResolution::Unique {
-                project: ex_proj,
-                redirected: true,
-            };
+        // Direct `<root>/example` shortcut applies only to single-package plugin/library roots,
+        // never to a `PubWorkspaceRoot` (which may also host `apps/*` alongside `example/`).
+        if matches!(
+            base_proj.role,
+            PackageRole::FlutterPlugin | PackageRole::FlutterPackage | PackageRole::DartPackage
+        ) {
+            let direct_example = base_dir.join("example");
+            if let Some(ex_proj) = inspect_project_dir(&direct_example)
+                && ex_proj.role.is_runnable()
+            {
+                return RunnableTargetResolution::Unique {
+                    project: ex_proj,
+                    redirected: true,
+                };
+            }
         }
 
         // Priority 2: any runnable sub-projects under `base_dir`
@@ -891,6 +903,25 @@ pub fn strip_prefix_normalized(path: &Path, base: &Path) -> Option<PathBuf> {
         return Some(rel.to_path_buf());
     }
     None
+}
+
+/// Rebases a relative file argument (such as `--dart-define-from-file`) from `raw_cwd`
+/// to `target_root` when launching/running a redirected subproject.
+pub fn rebase_relative_file_path(raw_file: &str, raw_cwd: &Path, target_root: &Path) -> String {
+    let p = Path::new(raw_file);
+    if p.is_absolute() || target_root.join(p).exists() {
+        return raw_file.to_string();
+    }
+    let from_raw = flutter_debugger_protocol::clean_relative_segments(&raw_cwd.join(p));
+    if from_raw.exists() {
+        if let Some(rel) = strip_prefix_normalized(&from_raw, target_root) {
+            rel.to_string_lossy().replace('\\', "/")
+        } else {
+            from_raw.to_string_lossy().into_owned()
+        }
+    } else {
+        raw_file.to_string()
+    }
 }
 
 /// Resolves the executable path for `flutter` or `dart`.
@@ -1217,5 +1248,102 @@ dev_dependencies:
 
         assert!(is_pure_dart_script_path(&tool_file, dir.path(), None));
         assert!(!is_pure_dart_script_path(&lib_file, dir.path(), None));
+    }
+
+    #[test]
+    fn flutter_package_with_uses_material_design_is_not_misclassified_as_app() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pkg = dir.path().join("design_system");
+        let example = pkg.join("example");
+        fs::create_dir_all(pkg.join("lib")).unwrap();
+        fs::create_dir_all(example.join("lib")).unwrap();
+        fs::create_dir_all(example.join("macos")).unwrap();
+        fs::write(
+            pkg.join("pubspec.yaml"),
+            "name: design_system\ndependencies:\n  flutter:\n    sdk: flutter\nflutter:\n  uses-material-design: true\n",
+        )
+        .unwrap();
+        fs::write(
+            example.join("pubspec.yaml"),
+            "name: design_system_example\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        )
+        .unwrap();
+        fs::write(example.join("lib/main.dart"), "void main() {}").unwrap();
+
+        let info = inspect_project_dir(&pkg).expect("pkg");
+        assert_eq!(info.role, PackageRole::FlutterPackage);
+
+        match resolve_runnable_targets(&pkg) {
+            RunnableTargetResolution::Unique {
+                project,
+                redirected,
+            } => {
+                assert!(redirected);
+                assert_eq!(project.root, example);
+            }
+            other => panic!("Expected Unique redirection to example, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pub_workspace_root_with_example_and_sub_app_reports_ambiguous() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = dir.path().join("ws");
+        let example = ws.join("example");
+        let mobile = ws.join("apps/mobile");
+        fs::create_dir_all(example.join("lib")).unwrap();
+        fs::create_dir_all(mobile.join("lib")).unwrap();
+        fs::write(
+            ws.join("pubspec.yaml"),
+            "name: _\npublish_to: none\nenvironment:\n  sdk: ^3.7.0\nworkspace:\n  - example\n  - apps/mobile\n",
+        )
+        .unwrap();
+        fs::write(
+            example.join("pubspec.yaml"),
+            "name: ws_example\nresolution: workspace\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        )
+        .unwrap();
+        fs::write(example.join("lib/main.dart"), "void main() {}").unwrap();
+        fs::write(
+            mobile.join("pubspec.yaml"),
+            "name: mobile\nresolution: workspace\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        )
+        .unwrap();
+        fs::write(mobile.join("lib/main.dart"), "void main() {}").unwrap();
+
+        match resolve_runnable_targets(&ws) {
+            RunnableTargetResolution::Ambiguous { candidates } => {
+                let roots: Vec<PathBuf> = candidates.into_iter().map(|c| c.root).collect();
+                assert!(roots.contains(&example));
+                assert!(roots.contains(&mobile));
+            }
+            other => panic!("Expected Ambiguous for PubWorkspaceRoot, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn find_workspace_root_reaches_outermost_melos_root_from_deep_source_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("melos_repo");
+        let plugin = repo.join("packages/my_plugin");
+        let example = plugin.join("example");
+        let deep_file = example.join("lib/src/features/auth/login_page.dart");
+        fs::create_dir_all(deep_file.parent().unwrap()).unwrap();
+        fs::write(repo.join("melos.yaml"), "name: melos_repo\npackages:\n  - packages/**\n")
+            .unwrap();
+        fs::write(
+            plugin.join("pubspec.yaml"),
+            "name: my_plugin\nflutter:\n  plugin:\n    platforms: {}\n",
+        )
+        .unwrap();
+        fs::write(
+            example.join("pubspec.yaml"),
+            "name: my_plugin_example\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        )
+        .unwrap();
+        fs::write(&deep_file, "void main() {}").unwrap();
+
+        let ws_root = find_workspace_root(&deep_file).expect("workspace root found");
+        assert_eq!(ws_root, repo);
     }
 }

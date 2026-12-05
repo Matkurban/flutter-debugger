@@ -76,6 +76,7 @@ impl DiskCache {
         let _ = self.write_json(&self.root_dir.join("devices.json"), &cache);
     }
 
+    #[allow(dead_code)]
     pub fn get_selected_device(&self, project_root: &Path) -> Option<String> {
         let store: SelectedDevicesStore = self
             .read_json(&self.root_dir.join("selected_devices.json"))
@@ -226,45 +227,46 @@ pub fn resolve_effective_device(
     let device_cache = cache.load_devices();
 
     if let Some(selected_id) = selected {
-        if let Some(dc) = device_cache.as_ref()
-            && !dc.devices.is_empty()
-            && is_fresh(dc.fetched_at_unix, 120)
-        {
-            if let Some(online_dev) = dc.devices.iter().find(|d| d.id == selected_id) {
-                if is_device_compatible_with_platforms(online_dev, &enabled_platforms) {
-                    return Some(ResolvedDevice {
-                        id: selected_id,
-                        auto_selected_notice: None,
-                    });
-                }
+        // 1. Static platform compatibility check (ALWAYS enforced, even if devices.json is >120s old)
+        if !enabled_platforms.is_empty() {
+            let selected_platform = device_cache
+                .as_ref()
+                .and_then(|dc| dc.devices.iter().find(|d| d.id == selected_id))
+                .and_then(device_platform_dir)
+                .or_else(|| infer_device_platform_from_id(&selected_id));
 
-                if let Some(best) = pick_best_default_device(&runnable_root, &dc.devices) {
-                    return Some(ResolvedDevice {
-                        id: best.id.clone(),
-                        auto_selected_notice: Some(format!(
-                            "Selected device \"{selected_id}\" is not supported by this project's enabled platforms ({}); auto-selected {} ({}). Run \"Flutter: Select Device\" to switch.",
-                            enabled_platforms.join(", "),
-                            best.name,
-                            best.id
-                        )),
-                    });
-                }
-
-                return Some(ResolvedDevice {
-                    id: selected_id,
-                    auto_selected_notice: None,
-                });
-            }
-
-            if let Some(best) = pick_best_default_device(&runnable_root, &dc.devices) {
+            if let Some(plat) = selected_platform
+                && !enabled_platforms.contains(&plat)
+                && let Some(dc) = device_cache.as_ref()
+                && !dc.devices.is_empty()
+                && let Some(best) = pick_best_default_device(&runnable_root, &dc.devices)
+            {
                 return Some(ResolvedDevice {
                     id: best.id.clone(),
                     auto_selected_notice: Some(format!(
-                        "Previously selected device \"{selected_id}\" is offline; auto-selected {} ({}). Run \"Flutter: Select Device\" to switch.",
-                        best.name, best.id
+                        "Selected device \"{selected_id}\" is not supported by this project's enabled platforms ({}); auto-selected {} ({}). Run \"Flutter: Select Device\" to switch.",
+                        enabled_platforms.join(", "),
+                        best.name,
+                        best.id
                     )),
                 });
             }
+        }
+
+        // 2. Online/offline liveness check (only trusted when devices.json is fresh <=120s)
+        if let Some(dc) = device_cache.as_ref()
+            && !dc.devices.is_empty()
+            && is_fresh(dc.fetched_at_unix, 120)
+            && !dc.devices.iter().any(|d| d.id == selected_id)
+            && let Some(best) = pick_best_default_device(&runnable_root, &dc.devices)
+        {
+            return Some(ResolvedDevice {
+                id: best.id.clone(),
+                auto_selected_notice: Some(format!(
+                    "Previously selected device \"{selected_id}\" is offline; auto-selected {} ({}). Run \"Flutter: Select Device\" to switch.",
+                    best.name, best.id
+                )),
+            });
         }
 
         return Some(ResolvedDevice {
@@ -287,6 +289,16 @@ pub fn resolve_effective_device(
     }
 
     None
+}
+
+fn infer_device_platform_from_id(device_id: &str) -> Option<&'static str> {
+    match device_id.trim().to_ascii_lowercase().as_str() {
+        "macos" => Some("macos"),
+        "linux" => Some("linux"),
+        "windows" => Some("windows"),
+        "chrome" | "edge" | "web-server" => Some("web"),
+        _ => None,
+    }
 }
 
 pub fn device_platform_dir(device: &FlutterDevice) -> Option<&'static str> {
@@ -409,5 +421,57 @@ mod tests {
         assert!(!is_fresh(0, 60));
         assert!(is_fresh(now_unix(), 60));
         assert!(!is_fresh(now_unix().saturating_sub(120), 60));
+    }
+
+    #[test]
+    fn stale_device_cache_still_enforces_platform_compatibility_fallback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = DiskCache::with_root(dir.path().join(".cache"));
+
+        // Write a STALE (>120s old) devices.json containing both macOS and an iOS device
+        let stale_cache = DeviceCache {
+            fetched_at_unix: now_unix().saturating_sub(600),
+            devices: vec![
+                FlutterDevice {
+                    id: "macos".into(),
+                    name: "macOS".into(),
+                    target_platform: "darwin".into(),
+                    emulator: false,
+                    sdk: "macOS 15".into(),
+                },
+                FlutterDevice {
+                    id: "iphone-16".into(),
+                    name: "iPhone 16".into(),
+                    target_platform: "ios".into(),
+                    emulator: true,
+                    sdk: "iOS 18".into(),
+                },
+            ],
+        };
+        cache
+            .write_json(&cache.root_dir().join("devices.json"), &stale_cache)
+            .expect("write stale cache");
+
+        // Mobile-only Flutter app (`ios/` + `android/`, NO `macos/`)
+        let mobile_app = dir.path().join("mobile_app");
+        fs::create_dir_all(mobile_app.join("lib")).unwrap();
+        fs::create_dir_all(mobile_app.join("ios")).unwrap();
+        fs::create_dir_all(mobile_app.join("android")).unwrap();
+        fs::write(
+            mobile_app.join("pubspec.yaml"),
+            "name: mobile_app\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        )
+        .unwrap();
+        fs::write(mobile_app.join("lib/main.dart"), "void main() {}").unwrap();
+
+        cache.set_selected_device(&mobile_app, "macos");
+
+        let resolved =
+            resolve_effective_device(&cache, &mobile_app, None).expect("resolved device");
+        assert_eq!(resolved.id, "iphone-16");
+        let notice = resolved
+            .auto_selected_notice
+            .expect("must warn about platform incompatibility");
+        assert!(notice.contains("not supported"));
     }
 }

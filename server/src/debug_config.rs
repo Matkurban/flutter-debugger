@@ -431,13 +431,22 @@ pub fn build_debug_presets_for_root(config_root: &Path) -> Vec<Value> {
                 "program": "$ZED_RELATIVE_FILE",
                 "isTest": true
             }));
-            entries.push(json!({
+            let mut all_tests = json!({
                 "adapter": "Flutter",
                 "label": format!("{test_prefix}: All Tests (Breakpoints)"),
                 "request": "launch",
                 "program": "test",
                 "isTest": true
-            }));
+            });
+            // When `config_root` has no root `pubspec.yaml` (single-app Monorepo), scope All Tests
+            // to the sole subproject. When `root_proj` exists (e.g. plugin root + example/), keep
+            // All Tests targeting the root package itself.
+            if root_proj.is_none()
+                && let Some(cwd) = explicit_cwd
+            {
+                all_tests["cwd"] = json!(cwd);
+            }
+            entries.push(all_tests);
         }
         n if n > 1 => {
             for target in &runnable {
@@ -530,6 +539,9 @@ pub fn build_tasks_presets_for_root(config_root: &Path) -> Vec<Value> {
         let target = runnable[0];
         let proj_rel = relative_subpath(config_root, &target.root);
         let proj_opt = proj_rel.as_deref();
+        // Package-level tasks (`pub-*`, `build-runner`, `clean`) target the sole subproject when
+        // `config_root` has no root `pubspec.yaml`, while remaining at root for plugins with `example/`.
+        let pkg_proj_opt = if root_proj.is_none() { proj_opt } else { None };
 
         if !target.role.is_flutter_runnable() {
             return vec![
@@ -540,32 +552,38 @@ pub fn build_tasks_presets_for_root(config_root: &Path) -> Vec<Value> {
                     "always",
                     false,
                 ),
-                task_item("Dart: Pub Get", ctl, &["ctl", "pub-get"], "always", false),
-                task_item(
+                task_item_owned(
+                    "Dart: Pub Get",
+                    ctl,
+                    with_project(&["ctl", "pub-get"], pkg_proj_opt),
+                    "always",
+                    false,
+                ),
+                task_item_owned(
                     "Dart: Pub Upgrade",
                     ctl,
-                    &["ctl", "pub-upgrade"],
+                    with_project(&["ctl", "pub-upgrade"], pkg_proj_opt),
                     "always",
                     false,
                 ),
-                task_item(
+                task_item_owned(
                     "Dart: Pub Outdated",
                     ctl,
-                    &["ctl", "pub-outdated"],
+                    with_project(&["ctl", "pub-outdated"], pkg_proj_opt),
                     "always",
                     false,
                 ),
-                task_item(
+                task_item_owned(
                     "Dart: Build Runner Build",
                     ctl,
-                    &["ctl", "build-runner", "build"],
+                    with_project(&["ctl", "build-runner", "build"], pkg_proj_opt),
                     "always",
                     false,
                 ),
-                task_item(
+                task_item_owned(
                     "Dart: Build Runner Watch",
                     ctl,
-                    &["ctl", "build-runner", "watch"],
+                    with_project(&["ctl", "build-runner", "watch"], pkg_proj_opt),
                     "always",
                     false,
                 ),
@@ -706,36 +724,48 @@ pub fn build_tasks_presets_for_root(config_root: &Path) -> Vec<Value> {
                 "no_focus",
                 true,
             ),
-            task_item(
+            task_item_owned(
                 "Flutter: Build Runner Watch",
                 ctl,
-                &["ctl", "build-runner", "watch"],
+                with_project(&["ctl", "build-runner", "watch"], pkg_proj_opt),
                 "always",
                 false,
             ),
-            task_item(
+            task_item_owned(
                 "Flutter: Build Runner Build",
                 ctl,
-                &["ctl", "build-runner", "build"],
+                with_project(&["ctl", "build-runner", "build"], pkg_proj_opt),
                 "always",
                 false,
             ),
-            task_item("Flutter: Pub Get", ctl, &["ctl", "pub-get"], "always", false),
-            task_item(
+            task_item_owned(
+                "Flutter: Pub Get",
+                ctl,
+                with_project(&["ctl", "pub-get"], pkg_proj_opt),
+                "always",
+                false,
+            ),
+            task_item_owned(
                 "Flutter: Pub Upgrade",
                 ctl,
-                &["ctl", "pub-upgrade"],
+                with_project(&["ctl", "pub-upgrade"], pkg_proj_opt),
                 "always",
                 false,
             ),
-            task_item(
+            task_item_owned(
                 "Flutter: Pub Outdated",
                 ctl,
-                &["ctl", "pub-outdated"],
+                with_project(&["ctl", "pub-outdated"], pkg_proj_opt),
                 "always",
                 false,
             ),
-            task_item("Flutter: Clean", ctl, &["ctl", "clean"], "always", false),
+            task_item_owned(
+                "Flutter: Clean",
+                ctl,
+                with_project(&["ctl", "clean"], pkg_proj_opt),
+                "always",
+                false,
+            ),
             task_item("Flutter: Doctor", ctl, &["ctl", "doctor"], "always", false),
         ];
     }
@@ -1306,5 +1336,80 @@ mod tests {
         let lib_presets = build_debug_presets_for_root(&lib_dir);
         assert!(lib_presets.iter().all(|p| p["program"] != "lib/main.dart"));
         assert!(lib_presets.iter().all(|p| p["program"] != "bin/main.dart"));
+    }
+
+    #[test]
+    fn flutter_package_with_uses_material_design_generates_only_example_run_presets() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pkg = dir.path().join("design_kit");
+        let example = pkg.join("example");
+        fs::create_dir_all(pkg.join("lib")).unwrap();
+        fs::create_dir_all(example.join("lib")).unwrap();
+        fs::create_dir_all(example.join("macos")).unwrap();
+        fs::write(
+            pkg.join("pubspec.yaml"),
+            "name: design_kit\ndependencies:\n  flutter:\n    sdk: flutter\nflutter:\n  uses-material-design: true\n",
+        )
+        .unwrap();
+        fs::write(
+            example.join("pubspec.yaml"),
+            "name: design_kit_example\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        )
+        .unwrap();
+        fs::write(example.join("lib/main.dart"), "void main() {}").unwrap();
+
+        let presets = build_debug_presets_for_root(&pkg);
+        let debug = presets
+            .iter()
+            .find(|p| p["label"] == "Flutter: Debug")
+            .expect("single Flutter: Debug preset targeting example");
+        assert_eq!(debug["cwd"], "example");
+        assert_eq!(debug["program"], "lib/main.dart");
+        assert!(
+            presets
+                .iter()
+                .all(|p| p["label"] != "Flutter: Debug (.)"),
+            "Must not treat package root as a second runnable app"
+        );
+    }
+
+    #[test]
+    fn single_app_monorepo_without_root_pubspec_scopes_all_tests_and_package_tasks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("single_app_mono");
+        let mobile = repo.join("apps/mobile");
+        fs::create_dir_all(mobile.join("lib")).unwrap();
+        fs::create_dir_all(mobile.join("macos")).unwrap();
+        fs::write(
+            mobile.join("pubspec.yaml"),
+            "name: mobile\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        )
+        .unwrap();
+        fs::write(mobile.join("lib/main.dart"), "void main() {}").unwrap();
+
+        let debug_presets = build_debug_presets_for_root(&repo);
+        let all_tests = debug_presets
+            .iter()
+            .find(|p| p["label"] == "Flutter: All Tests (Breakpoints)")
+            .expect("all tests");
+        assert_eq!(all_tests["cwd"], "apps/mobile");
+
+        let tasks = build_tasks_presets_for_root(&repo);
+        let pub_get = tasks
+            .iter()
+            .find(|t| t["label"] == "Flutter: Pub Get")
+            .expect("pub get");
+        assert_eq!(
+            pub_get["args"],
+            json!(["ctl", "pub-get", "--project", "apps/mobile"])
+        );
+        let clean = tasks
+            .iter()
+            .find(|t| t["label"] == "Flutter: Clean")
+            .expect("clean");
+        assert_eq!(
+            clean["args"],
+            json!(["ctl", "clean", "--project", "apps/mobile"])
+        );
     }
 }

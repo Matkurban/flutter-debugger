@@ -27,8 +27,9 @@ use crate::ipc::{
 };
 use crate::process_util::{build_command, terminate_child_tree};
 use crate::project::{
-    ProjectInfo, ProjectKind, RunnableTargetResolution, detect_enabled_platforms,
-    find_project_for_path, is_pure_dart_script_path, primary_entrypoint, resolve_runnable_targets,
+    PackageRole, ProjectInfo, ProjectKind, RunnableTargetResolution, detect_enabled_platforms,
+    discover_workspace_projects, find_project_for_path, is_pure_dart_script_path,
+    primary_entrypoint, rebase_relative_file_path, resolve_runnable_targets,
     resolve_sdk_executable, strip_prefix_normalized,
 };
 use crate::runner::strip_ansi_codes;
@@ -210,7 +211,7 @@ async fn cmd_status(args: &[String]) -> Result<(), String> {
     let project_flag = parse_project_flag(args);
     let sessions = if let Some(p) = project_flag {
         let root = resolve_project_root(Some(&p));
-        crate::ipc::find_sessions_for_project(&cache, &root)
+        crate::ipc::find_related_sessions_for_project(&cache, &root, &[])
     } else {
         list_active_sessions(&cache)
     };
@@ -596,7 +597,13 @@ fn resolve_ctl_run_target(
     base_dir: &Path,
     target: Option<&str>,
 ) -> Result<(ProjectInfo, ProjectKind, String, Option<String>), String> {
-    if let Some(t) = target.map(str::trim).filter(|s| !s.is_empty()) {
+    let trimmed_target = target.map(str::trim).filter(|s| !s.is_empty());
+    let is_default_fallback = matches!(
+        trimmed_target,
+        None | Some("lib/main.dart") | Some("bin/main.dart")
+    );
+
+    if let Some(t) = trimmed_target {
         let abs_t = if Path::new(t).is_absolute() {
             flutter_debugger_protocol::clean_relative_segments(Path::new(t))
         } else {
@@ -625,13 +632,21 @@ fn resolve_ctl_run_target(
             project,
             redirected,
         } => {
-            let entry = target
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .filter(|t| project.root.join(t).exists())
-                .or_else(|| primary_entrypoint(&project))
-                .unwrap_or_else(|| "lib/main.dart".to_string());
+            let entry = if let Some(t) = trimmed_target {
+                if project.root.join(t).exists() {
+                    t.to_string()
+                } else if is_default_fallback {
+                    primary_entrypoint(&project).unwrap_or_else(|| t.to_string())
+                } else {
+                    return Err(format!(
+                        "Target file `{t}` not found in `{}` (or `{}`).",
+                        base_dir.display(),
+                        project.root.display()
+                    ));
+                }
+            } else {
+                primary_entrypoint(&project).unwrap_or_else(|| "lib/main.dart".to_string())
+            };
 
             let notice = if redirected {
                 let rel_dir = strip_prefix_normalized(&project.root, base_dir)
@@ -657,6 +672,14 @@ fn resolve_ctl_run_target(
             Ok((project, effective_kind, entry, notice))
         }
         RunnableTargetResolution::Ambiguous { candidates } => {
+            if let Some(t) = trimmed_target
+                && !is_default_fallback
+            {
+                return Err(format!(
+                    "Target file `{t}` not found in `{}`.",
+                    base_dir.display()
+                ));
+            }
             let list: Vec<String> = candidates
                 .iter()
                 .map(|c| {
@@ -674,6 +697,14 @@ fn resolve_ctl_run_target(
             ))
         }
         RunnableTargetResolution::None { base_project } => {
+            if let Some(t) = trimmed_target
+                && !is_default_fallback
+            {
+                return Err(format!(
+                    "Target file `{t}` not found in `{}`.",
+                    base_dir.display()
+                ));
+            }
             if let Some(proj) = base_project {
                 Err(format!(
                     "`{}` is a {:?} library package with no runnable entrypoint (no `example/` app or `bin/` executable).",
@@ -729,7 +760,12 @@ async fn cmd_run(args: &[String]) -> Result<(), String> {
 
     let mode = parsed.mode;
     let flavor = parsed.flavor;
-    let dart_define_from_file = parsed.dart_define_from_file;
+    let dart_define_from_file = parsed
+        .dart_define_from_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|f| rebase_relative_file_path(f, &base_dir, &project.root));
     let cache = DiskCache::default_location();
     let extra_args = parsed.extra_args;
     let (device_id, pass_device_flag) =
@@ -1644,9 +1680,7 @@ async fn cmd_build_runner(args: &[String]) -> Result<(), String> {
 async fn cmd_passthrough_flutter(args: &[String], subargs: &[&str]) -> Result<(), String> {
     let project_flag = parse_project_flag(args);
     let root = resolve_project_root(project_flag.as_deref());
-    let kind = find_project_for_path(&root)
-        .map(|p| p.kind)
-        .unwrap_or(ProjectKind::Flutter);
+    let kind = resolve_passthrough_tool_kind(&root, subargs);
     let custom_sdk = std::env::var("FLUTTER_SDK_PATH").ok();
     let exe = resolve_sdk_executable(&root, kind, custom_sdk.as_deref());
 
@@ -1663,6 +1697,30 @@ async fn cmd_passthrough_flutter(args: &[String], subargs: &[&str]) -> Result<()
             subargs.join(" "),
             status.code().unwrap_or(-1)
         ))
+    }
+}
+
+fn resolve_passthrough_tool_kind(root: &Path, subargs: &[&str]) -> ProjectKind {
+    // `doctor` and `clean` are Flutter-only CLI commands.
+    if matches!(subargs.first().copied(), Some("doctor" | "clean")) {
+        return ProjectKind::Flutter;
+    }
+
+    if let Some(proj) = find_project_for_path(root)
+        && proj.role != PackageRole::PubWorkspaceRoot
+    {
+        return proj.kind;
+    }
+
+    // For a PubWorkspaceRoot or directory without root `pubspec.yaml`, use `flutter`
+    // if any member package in the workspace is a Flutter package.
+    if discover_workspace_projects(root)
+        .iter()
+        .any(|p| p.kind == ProjectKind::Flutter)
+    {
+        ProjectKind::Flutter
+    } else {
+        ProjectKind::Dart
     }
 }
 
@@ -1947,6 +2005,27 @@ mod tests {
         assert_eq!(cli_kind, ProjectKind::Dart);
         assert_eq!(cli_target, "bin/my_cli.dart");
         assert!(cli_notice.is_none());
+
+        // 3. Explicit nonexistent `-t` must return an error (never silently fall back to lib/main.dart)
+        let err = resolve_ctl_run_target(&plugin, Some("lib/nonexistent.dart"))
+            .expect_err("explicit missing target must error");
+        assert!(err.contains("lib/nonexistent.dart"));
+
+        // 4. `--dart-define-from-file` placed at plugin root rebases to a valid path when redirected to example/
+        let env_file = plugin.join("env.json");
+        fs::write(&env_file, r#"{"ENV":"dev"}"#).unwrap();
+        let rebased_env = rebase_relative_file_path("env.json", &plugin, &example);
+        assert!(Path::new(&rebased_env).is_file());
+
+        // 5. Passthrough tool resolution: doctor/clean always Flutter; PubWorkspace with Flutter member uses Flutter
+        assert_eq!(
+            resolve_passthrough_tool_kind(&cli, &["doctor", "-v"]),
+            ProjectKind::Flutter
+        );
+        assert_eq!(
+            resolve_passthrough_tool_kind(&cli, &["clean"]),
+            ProjectKind::Flutter
+        );
     }
 
     #[test]
