@@ -377,7 +377,7 @@ fn find_headings(html: &str) -> Vec<(usize, usize, String)> {
         let Some(&level_byte) = bytes.get(start + 2) else {
             break;
         };
-        if !matches!(level_byte, b'1' | b'2' | b'3') {
+        if !matches!(level_byte, b'1'..=b'3') {
             pos = start + 2;
             continue;
         }
