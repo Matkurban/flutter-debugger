@@ -7,8 +7,9 @@ use serde_json::json;
 use tower_lsp_server::ls_types::{
     CodeAction, CodeActionKind, CodeActionOrCommand, CodeLens, Command, CompletionItem,
     CompletionItemKind, CompletionTextEdit, Diagnostic, DiagnosticSeverity, DiagnosticTag,
-    DocumentLink, Documentation, InlayHint, InlayHintLabel, InlayHintTooltip, MarkupContent,
-    MarkupKind, NumberOrString, Position, Range, TextEdit, Uri, WorkspaceEdit,
+    DocumentLink, Documentation, InlayHint, InlayHintLabel, InlayHintLabelPart,
+    InlayHintLabelPartTooltip, InlayHintTooltip, MarkupContent, MarkupKind, NumberOrString,
+    Position, Range, TextEdit, Uri, WorkspaceEdit,
 };
 
 use crate::lsp::pubspec::eval::DependencyEvaluation;
@@ -32,6 +33,7 @@ pub const CMD_PUB_OUTDATED: &str = "flutterDebugger.pubOutdated";
 pub const CMD_PUB_IGNORE: &str = "flutterDebugger.ignorePubUpdate";
 pub const CMD_PUB_UNIGNORE: &str = "flutterDebugger.unignorePubUpdate";
 pub const CMD_PUB_OPEN_IGNORE_FILE: &str = "flutterDebugger.openPubIgnoreFile";
+pub const CMD_PUB_APPLY_EDIT: &str = "flutterDebugger.applyPubEdit";
 
 /// Builds the unified list of diagnostics for `pubspec.yaml` / `pubspec_overrides.yaml`,
 /// combining missing `flutter.assets`/`fonts` warnings with dependency version/health diagnostics
@@ -267,9 +269,13 @@ pub fn build_pubspec_document_links(
 }
 
 /// Builds actionable inline `InlayHint`s at the end of hosted dependency lines.
-/// Clicking an outdated or retracted hint applies the version upgrade directly via `text_edits`.
+///
+/// For Zed 1.33+, actionable hints emit `InlayHintLabel::LabelParts` with an attached
+/// `InlayHintLabelPart.command` (`flutterDebugger.applyPubEdit`) so single-clicking immediately
+/// upgrades/syncs the constraint, while also populating `text_edits` for `editor: accept inlay hint`.
 #[must_use]
 pub fn build_pubspec_inlay_hints(
+    uri: &Uri,
     evals: &[DependencyEvaluation],
     visible_range: Range,
     config: &PubspecConfig,
@@ -284,11 +290,12 @@ pub fn build_pubspec_inlay_hints(
             e.dep.hint_position.line >= visible_range.start.line
                 && e.dep.hint_position.line <= visible_range.end.line
         })
-        .filter_map(|eval| build_single_inlay_hint(eval, config))
+        .filter_map(|eval| build_single_inlay_hint(uri, eval, config))
         .collect()
 }
 
 fn build_single_inlay_hint(
+    uri: &Uri,
     eval: &DependencyEvaluation,
     config: &PubspecConfig,
 ) -> Option<InlayHint> {
@@ -296,7 +303,7 @@ fn build_single_inlay_hint(
         return None;
     }
 
-    let (label, text_edits, tooltip) = if eval.info.is_discontinued {
+    let (label, edit, tip_text) = if eval.info.is_discontinued {
         let lbl = match &eval.info.replaced_by {
             Some(rep) => format!("⚠ discontinued (use {rep})"),
             None => "⚠ discontinued".to_string(),
@@ -304,22 +311,20 @@ fn build_single_inlay_hint(
         (
             lbl,
             None,
-            Some(InlayHintTooltip::String(
-                "Package is discontinued on pub.dev".to_string(),
-            )),
+            Some("Package is discontinued on pub.dev".to_string()),
         )
     } else if eval.current_retracted {
         match eval.preferred_upgrade_edit() {
             Some((latest, new_text)) => (
                 format!("⚠ retracted → {latest}"),
-                Some(vec![TextEdit {
+                Some(TextEdit {
                     range: eval.dep.version_range,
                     new_text: new_text.clone(),
-                }]),
-                Some(InlayHintTooltip::String(format!(
+                }),
+                Some(format!(
                     "Click to upgrade `{}` to {new_text}",
                     eval.dep.name
-                ))),
+                )),
             ),
             None => ("⚠ retracted".to_string(), None, None),
         }
@@ -329,14 +334,14 @@ fn build_single_inlay_hint(
                 if let Some((locked, synced)) = eval.sync_to_lock_edit() {
                     (
                         format!("⇄ {locked} (locked)"),
-                        Some(vec![TextEdit {
+                        Some(TextEdit {
                             range: eval.dep.version_range,
                             new_text: synced.clone(),
-                        }]),
-                        Some(InlayHintTooltip::String(format!(
+                        }),
+                        Some(format!(
                             "Locked at {locked} in pubspec.lock — click to sync `{}` to {synced}",
                             eval.dep.name
-                        ))),
+                        )),
                     )
                 } else {
                     if eval.muted_newer_version || !config.show_up_to_date_hints {
@@ -368,11 +373,11 @@ fn build_single_inlay_hint(
                 };
                 (
                     lbl,
-                    Some(vec![TextEdit {
+                    Some(TextEdit {
                         range: eval.dep.version_range,
                         new_text,
-                    }]),
-                    Some(InlayHintTooltip::String(tip)),
+                    }),
+                    Some(tip),
                 )
             }
             UpgradeKind::Minor | UpgradeKind::Patch | UpgradeKind::Prerelease => {
@@ -393,36 +398,65 @@ fn build_single_inlay_hint(
                 };
                 (
                     lbl,
-                    Some(vec![TextEdit {
+                    Some(TextEdit {
                         range: eval.dep.version_range,
                         new_text,
-                    }]),
-                    Some(InlayHintTooltip::String(tip)),
+                    }),
+                    Some(tip),
                 )
             }
         }
     } else if let Some((locked, synced)) = eval.sync_to_lock_edit() {
         (
             format!("⇄ {locked} (locked)"),
-            Some(vec![TextEdit {
+            Some(TextEdit {
                 range: eval.dep.version_range,
                 new_text: synced.clone(),
-            }]),
-            Some(InlayHintTooltip::String(format!(
+            }),
+            Some(format!(
                 "Locked at {locked} in pubspec.lock — click to sync `{}` to {synced}",
                 eval.dep.name
-            ))),
+            )),
         )
     } else {
         return None;
     };
 
+    let (hint_label, text_edits) = if let Some(edit) = edit {
+        let cmd_title = tip_text
+            .clone()
+            .unwrap_or_else(|| format!("Update `{}`", eval.dep.name));
+        let cmd = Command {
+            title: cmd_title,
+            command: CMD_PUB_APPLY_EDIT.to_string(),
+            arguments: Some(vec![
+                json!(uri.as_str()),
+                json!(edit.range.start.line),
+                json!(edit.range.start.character),
+                json!(edit.range.end.line),
+                json!(edit.range.end.character),
+                json!(edit.new_text),
+            ]),
+        };
+        let part = InlayHintLabelPart {
+            value: label,
+            tooltip: tip_text
+                .as_ref()
+                .map(|t| InlayHintLabelPartTooltip::String(t.clone())),
+            location: None,
+            command: Some(cmd),
+        };
+        (InlayHintLabel::LabelParts(vec![part]), Some(vec![edit]))
+    } else {
+        (InlayHintLabel::String(label), None)
+    };
+
     Some(InlayHint {
         position: eval.dep.hint_position,
-        label: InlayHintLabel::String(label),
+        label: hint_label,
         kind: None,
         text_edits,
-        tooltip,
+        tooltip: tip_text.map(InlayHintTooltip::String),
         padding_left: Some(true),
         padding_right: Some(false),
         data: None,
@@ -1231,17 +1265,25 @@ pub fn build_pubspec_code_actions(
         ));
     }
 
-    // 5. Manual refresh source action.
-    actions.push(CodeActionOrCommand::CodeAction(CodeAction {
-        title: "Flutter Debugger: Refresh dependency versions from pub.dev".to_string(),
-        kind: Some(CodeActionKind::SOURCE),
-        command: Some(Command {
-            title: "Refresh dependency versions".to_string(),
-            command: CMD_PUB_REFRESH.to_string(),
-            arguments: Some(vec![json!(uri_str)]),
-        }),
-        ..Default::default()
-    }));
+    // 5. Manual refresh & pub workflow source actions (accessible via Cmd+. even when code_lens is off).
+    actions.push(make_command_action(
+        "Flutter Debugger: Refresh dependency versions from pub.dev".to_string(),
+        CodeActionKind::SOURCE,
+        CMD_PUB_REFRESH,
+        vec![json!(uri_str)],
+    ));
+    actions.push(make_command_action(
+        "Flutter Debugger: Run pub get".to_string(),
+        CodeActionKind::SOURCE,
+        CMD_PUB_GET,
+        vec![json!(uri_str)],
+    ));
+    actions.push(make_command_action(
+        "Flutter Debugger: Run pub upgrade".to_string(),
+        CodeActionKind::SOURCE,
+        CMD_PUB_UPGRADE,
+        vec![json!(uri_str)],
+    ));
 
     actions
 }
@@ -1434,17 +1476,29 @@ mod tests {
                 && d.severity == Some(DiagnosticSeverity::INFORMATION)
         }));
 
-        // 2. Clickable InlayHints
+        // 2. Clickable InlayHints (Zed 1.33+ single-click LabelParts command + text_edits)
+        let uri: Uri = "file:///tmp/demo/pubspec.yaml".parse().expect("uri");
         let hints = build_pubspec_inlay_hints(
+            &uri,
             &evals,
             Range::new(Position::new(0, 0), Position::new(20, 0)),
             &config,
         );
         assert_eq!(hints.len(), 2);
         assert!(hints[0].text_edits.is_some());
+        match &hints[0].label {
+            InlayHintLabel::LabelParts(parts) => {
+                assert_eq!(parts.len(), 1);
+                assert_eq!(
+                    parts[0].command.as_ref().map(|c| c.command.as_str()),
+                    Some(CMD_PUB_APPLY_EDIT)
+                );
+                assert!(parts[0].tooltip.is_some());
+            }
+            other => panic!("expected clickable LabelParts, got {other:?}"),
+        }
 
         // 3. CodeActions include single compatible, single major, ignore rules, batch compatible, batch major (non-preferred), and refresh
-        let uri: Uri = "file:///tmp/demo/pubspec.yaml".parse().expect("uri");
         let empty_ignore = PubspecIgnoreConfig::default();
         let actions = build_pubspec_code_actions(
             &uri,
@@ -1614,6 +1668,7 @@ mod tests {
         assert!(hover_54.contains("Ignored Rules**: `>=6.0.0`"));
 
         // Case 2: Once declared & locked at 5.9.0 with `>=6.0.0`, diagnostics are empty AND InlayHint is completely silent (None)!
+        let uri: Uri = "file:///tmp/demo/pubspec.yaml".parse().expect("uri");
         let parsed_59 = parse_pubspec(
             "name: demo\nenvironment:\n  sdk: ^3.5.0\ndependencies:\n  dio: ^5.9.0\n",
         );
@@ -1639,6 +1694,7 @@ mod tests {
         );
         assert!(
             build_pubspec_inlay_hints(
+                &uri,
                 std::slice::from_ref(&dio_eval_59),
                 Range::new(Position::new(0, 0), Position::new(10, 0)),
                 &config,
@@ -1715,6 +1771,7 @@ mod tests {
         );
         assert!(
             build_pubspec_inlay_hints(
+                &uri,
                 std::slice::from_ref(&legacy_all),
                 Range::new(Position::new(0, 0), Position::new(10, 0)),
                 &config,
@@ -1723,7 +1780,6 @@ mod tests {
         );
 
         // Case 5: CodeActions offer Unignore + Open .zed/pubspec-ignore.json on ignored lines
-        let uri: Uri = "file:///tmp/demo/pubspec.yaml".parse().expect("uri");
         let mut ignore_cfg = PubspecIgnoreConfig {
             has_ignore_file: true,
             ..Default::default()
@@ -1865,7 +1921,9 @@ mod tests {
         assert!(http_diag.message.contains("pubspec.yaml declares ^1.2.0"));
 
         // 2. Inlay hints: crisp monochrome labels, ZERO emoji characters, clickable sync edit
+        let uri: Uri = "file:///tmp/demo/pubspec.yaml".parse().expect("uri");
         let hints = build_pubspec_inlay_hints(
+            &uri,
             &evals,
             Range::new(Position::new(0, 0), Position::new(10, 0)),
             &config,
@@ -1875,7 +1933,9 @@ mod tests {
             .iter()
             .map(|h| match &h.label {
                 InlayHintLabel::String(s) => s.clone(),
-                InlayHintLabel::LabelParts(_) => String::new(),
+                InlayHintLabel::LabelParts(parts) => {
+                    parts.iter().map(|p| p.value.as_str()).collect()
+                }
             })
             .collect();
         assert_eq!(hint_labels[0], "⇄ 5.9.0 (locked)");
@@ -1897,7 +1957,6 @@ mod tests {
         );
 
         // 3. CodeActions on dio line: preferred single sync + batch sync for all 3 drifted packages
-        let uri: Uri = "file:///tmp/demo/pubspec.yaml".parse().expect("uri");
         let empty_ignore = PubspecIgnoreConfig::default();
         let dio_actions = build_pubspec_code_actions(
             &uri,
@@ -2022,6 +2081,7 @@ mod tests {
         );
         assert_eq!(
             build_pubspec_inlay_hints(
+                &uri,
                 std::slice::from_ref(&http_drifted_muted),
                 Range::new(Position::new(0, 0), Position::new(10, 0)),
                 &config,
@@ -2042,6 +2102,7 @@ mod tests {
         );
         assert!(
             build_pubspec_inlay_hints(
+                &uri,
                 std::slice::from_ref(&http_synced_muted),
                 Range::new(Position::new(0, 0), Position::new(10, 0)),
                 &config,

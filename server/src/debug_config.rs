@@ -57,6 +57,8 @@ pub fn run_init_zed(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("Failed to update .zed/debug.json: {e}"))?;
     let (tasks_path, tasks_added) = sync_zed_tasks_json_for_root(&config_root, force)
         .map_err(|e| format!("Failed to update .zed/tasks.json: {e}"))?;
+    let (settings_path, settings_added) = sync_zed_settings_json_for_root(&config_root, force)
+        .map_err(|e| format!("Failed to update .zed/settings.json: {e}"))?;
 
     println!(
         "Updated {} ({debug_added} preset(s) added/updated)",
@@ -65,6 +67,10 @@ pub fn run_init_zed(args: &[String]) -> Result<(), String> {
     println!(
         "Updated {} ({tasks_added} task(s) added/updated)",
         tasks_path.display()
+    );
+    println!(
+        "Updated {} ({settings_added} setting(s) added/updated)",
+        settings_path.display()
     );
     Ok(())
 }
@@ -121,10 +127,22 @@ pub fn sync_zed_tasks_json_for_root(config_root: &Path, force: bool) -> io::Resu
     Ok((path, added))
 }
 
-/// Ensures `.zed/debug.json` and `.zed/tasks.json` exist at `config_root` (used by LSP).
+/// Losslessly creates or merges `.zed/settings.json` at `config_root` so Dart Closing Labels
+/// and `pubspec.yaml` Inlay Hints work out of the box in Zed 1.33+ (where global `inlay_hints.enabled`
+/// defaults to `false`), while preserving comments and existing user settings.
+pub fn sync_zed_settings_json_for_root(config_root: &Path, force: bool) -> io::Result<(PathBuf, usize)> {
+    let zed_dir = config_root.join(".zed");
+    fs::create_dir_all(&zed_dir)?;
+    let path = zed_dir.join("settings.json");
+    let changed = sync_zed_settings_file(&path, false, force)?;
+    Ok((path, changed))
+}
+
+/// Ensures `.zed/debug.json`, `.zed/tasks.json`, and `.zed/settings.json` exist at `config_root` (used by LSP).
 pub fn ensure_zed_debug_config_for_root(config_root: &Path) -> io::Result<(PathBuf, bool)> {
     let (debug_path, added) = sync_zed_debug_json_for_root(config_root, false)?;
     let _ = sync_zed_tasks_json_for_root(config_root, false);
+    let _ = sync_zed_settings_json_for_root(config_root, false);
     Ok((debug_path, added > 0))
 }
 
@@ -1067,6 +1085,669 @@ pub fn merge_json_array_file(
     Ok(changed)
 }
 
+/// Summary of whether Zed 1.33+ global & project settings have explicit configurations
+/// for CodeLens and Dart/YAML Inlay Hints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZedAssistSettingsStatus {
+    pub code_lens_configured: bool,
+    pub dart_inlay_hints_configured: bool,
+    pub yaml_inlay_hints_configured: bool,
+}
+
+impl ZedAssistSettingsStatus {
+    #[must_use]
+    pub fn all_configured(self) -> bool {
+        self.code_lens_configured
+            && self.dart_inlay_hints_configured
+            && self.yaml_inlay_hints_configured
+    }
+}
+
+/// Resolves Zed's global user `settings.json` path (`$ZED_CONFIG_DIR/settings.json`,
+/// `~/.config/zed/settings.json` on macOS/Linux, `%APPDATA%\Zed\settings.json` on Windows).
+#[must_use]
+pub fn default_zed_user_settings_path() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("ZED_CONFIG_DIR")
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir).join("settings.json"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        dirs::config_dir().map(|d| d.join("Zed").join("settings.json"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        dirs::home_dir().map(|h| h.join(".config").join("zed").join("settings.json"))
+    }
+}
+
+/// Inspects global `settings.json` and workspace `.zed/settings.json` files without modifying them.
+#[must_use]
+pub fn check_zed_editor_assist_status(
+    global_settings_path: Option<&Path>,
+    workspace_roots: &[PathBuf],
+) -> ZedAssistSettingsStatus {
+    let mut status = ZedAssistSettingsStatus {
+        code_lens_configured: false,
+        dart_inlay_hints_configured: false,
+        yaml_inlay_hints_configured: false,
+    };
+
+    if let Some(global_path) = global_settings_path
+        && let Some(obj) = read_jsonc_object_lossy(global_path)
+    {
+        if obj.contains_key("code_lens") {
+            status.code_lens_configured = true;
+        }
+        apply_inlay_status_from_object(&obj, &mut status);
+    }
+
+    for root in workspace_roots {
+        let proj_settings = root.join(".zed").join("settings.json");
+        if let Some(obj) = read_jsonc_object_lossy(&proj_settings) {
+            apply_inlay_status_from_object(&obj, &mut status);
+        }
+    }
+
+    status
+}
+
+fn read_jsonc_object_lossy(path: &Path) -> Option<serde_json::Map<String, Value>> {
+    let raw = fs::read_to_string(path).ok()?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let cleaned = strip_jsonc(&raw);
+    match serde_json::from_str::<Value>(&cleaned).ok()? {
+        Value::Object(map) => Some(map),
+        _ => None,
+    }
+}
+
+fn apply_inlay_status_from_object(
+    obj: &serde_json::Map<String, Value>,
+    status: &mut ZedAssistSettingsStatus,
+) {
+    if obj
+        .get("inlay_hints")
+        .and_then(Value::as_object)
+        .is_some_and(|m| m.contains_key("enabled"))
+    {
+        status.dart_inlay_hints_configured = true;
+        status.yaml_inlay_hints_configured = true;
+    }
+    if let Some(langs) = obj.get("languages").and_then(Value::as_object) {
+        if langs
+            .get("Dart")
+            .and_then(Value::as_object)
+            .and_then(|d| d.get("inlay_hints"))
+            .and_then(Value::as_object)
+            .is_some_and(|m| m.contains_key("enabled"))
+        {
+            status.dart_inlay_hints_configured = true;
+        }
+        if langs
+            .get("YAML")
+            .and_then(Value::as_object)
+            .and_then(|y| y.get("inlay_hints"))
+            .and_then(Value::as_object)
+            .is_some_and(|m| m.contains_key("enabled"))
+        {
+            status.yaml_inlay_hints_configured = true;
+        }
+    }
+}
+
+/// Losslessly ensures Zed's global user `settings.json` enables `code_lens`, `lsp_document_colors`,
+/// and `Dart`/`YAML` `inlay_hints` (required in Zed 1.33+, where `code_lens` is global-only and
+/// defaults to `"off"` and `inlay_hints.enabled` defaults to `false`), while preserving all existing
+/// JSONC comments and user preferences.
+pub fn sync_global_zed_user_settings(force: bool) -> io::Result<(PathBuf, usize)> {
+    let path = default_zed_user_settings_path().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "Could not determine Zed user configuration directory",
+        )
+    })?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let changed = sync_zed_settings_file(&path, true, force)?;
+    Ok((path, changed))
+}
+
+/// Losslessly updates a JSON/JSONC settings object file (`include_global_editor_keys` adds
+/// `"code_lens": "on"` and `"lsp_document_colors": "inlay"` for global `~/.config/zed/settings.json`).
+pub fn sync_zed_settings_file(
+    path: &Path,
+    include_global_editor_keys: bool,
+    force: bool,
+) -> io::Result<usize> {
+    let raw = if path.is_file() {
+        fs::read_to_string(path)?
+    } else {
+        String::new()
+    };
+
+    if raw.trim().is_empty() {
+        let mut root = serde_json::Map::new();
+        let mut count = 2usize;
+        if include_global_editor_keys {
+            root.insert("code_lens".to_string(), json!("on"));
+            root.insert("lsp_document_colors".to_string(), json!("inlay"));
+            count += 2;
+        }
+        root.insert(
+            "languages".to_string(),
+            json!({
+                "Dart": { "inlay_hints": { "enabled": true } },
+                "YAML": { "inlay_hints": { "enabled": true } }
+            }),
+        );
+        let serialized =
+            serde_json::to_string_pretty(&Value::Object(root)).unwrap_or_else(|_| "{}".to_string());
+        fs::write(path, format!("{serialized}\n"))?;
+        return Ok(count);
+    }
+
+    let cleaned = strip_jsonc(&raw);
+    let parsed: Value = serde_json::from_str(&cleaned).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Refusing to modify `{}` because it is not valid JSON/JSONC ({err}).",
+                path.display()
+            ),
+        )
+    })?;
+    let Some(mut obj) = parsed.as_object().cloned() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Refusing to modify `{}` because its root is not a JSON object.",
+                path.display()
+            ),
+        ));
+    };
+
+    let global_inlay_configured = obj
+        .get("inlay_hints")
+        .and_then(Value::as_object)
+        .is_some_and(|m| m.contains_key("enabled"));
+    let dart_inlay_configured = global_inlay_configured
+        || obj
+            .get("languages")
+            .and_then(Value::as_object)
+            .and_then(|l| l.get("Dart"))
+            .and_then(Value::as_object)
+            .and_then(|d| d.get("inlay_hints"))
+            .and_then(Value::as_object)
+            .is_some_and(|m| m.contains_key("enabled"));
+    let yaml_inlay_configured = global_inlay_configured
+        || obj
+            .get("languages")
+            .and_then(Value::as_object)
+            .and_then(|l| l.get("YAML"))
+            .and_then(Value::as_object)
+            .and_then(|y| y.get("inlay_hints"))
+            .and_then(Value::as_object)
+            .is_some_and(|m| m.contains_key("enabled"));
+
+    let need_code_lens = include_global_editor_keys && (force || !obj.contains_key("code_lens"));
+    let need_doc_colors =
+        include_global_editor_keys && (force || !obj.contains_key("lsp_document_colors"));
+    let need_dart = force || !dart_inlay_configured;
+    let need_yaml = force || !yaml_inlay_configured;
+
+    if !need_code_lens && !need_doc_colors && !need_dart && !need_yaml {
+        return Ok(0);
+    }
+
+    // Fast path when `force` is false: surgically insert ONLY missing keys into the raw JSONC text
+    // so 100% of existing comments, key order, and formatting remain untouched byte-for-byte.
+    if !force
+        && let Some((updated, count)) = try_surgical_jsonc_settings_insert(
+            &raw,
+            &obj,
+            need_code_lens,
+            need_doc_colors,
+            need_dart,
+            need_yaml,
+        )
+        && serde_json::from_str::<Value>(&strip_jsonc(&updated))
+            .is_ok_and(|v| v.is_object())
+    {
+        fs::write(path, updated)?;
+        return Ok(count);
+    }
+
+    // Fallback (used when `--force` overwrites existing keys or for unusual object layouts).
+    let mut changed = 0usize;
+    if need_code_lens {
+        obj.insert("code_lens".to_string(), json!("on"));
+        changed += 1;
+    }
+    if need_doc_colors {
+        obj.insert("lsp_document_colors".to_string(), json!("inlay"));
+        changed += 1;
+    }
+    if need_dart || need_yaml {
+        let langs = obj
+            .entry("languages".to_string())
+            .or_insert_with(|| json!({}));
+        if !langs.is_object() {
+            *langs = json!({});
+        }
+        let langs_map = langs.as_object_mut().expect("object");
+        for (lang_name, needed) in [("Dart", need_dart), ("YAML", need_yaml)] {
+            if !needed {
+                continue;
+            }
+            let lang_entry = langs_map
+                .entry(lang_name.to_string())
+                .or_insert_with(|| json!({}));
+            if !lang_entry.is_object() {
+                *lang_entry = json!({});
+            }
+            let ih = lang_entry
+                .as_object_mut()
+                .expect("object")
+                .entry("inlay_hints".to_string())
+                .or_insert_with(|| json!({}));
+            if !ih.is_object() {
+                *ih = json!({});
+            }
+            ih.as_object_mut()
+                .expect("object")
+                .insert("enabled".to_string(), json!(true));
+            changed += 1;
+        }
+    }
+
+    let serialized =
+        serde_json::to_string_pretty(&Value::Object(obj)).unwrap_or_else(|_| "{}".to_string());
+    fs::write(path, format!("{serialized}\n"))?;
+    Ok(changed)
+}
+
+fn try_surgical_jsonc_settings_insert(
+    raw: &str,
+    obj: &serde_json::Map<String, Value>,
+    need_code_lens: bool,
+    need_doc_colors: bool,
+    need_dart: bool,
+    need_yaml: bool,
+) -> Option<(String, usize)> {
+    let mut text = raw.to_string();
+    let mut changed = 0usize;
+
+    // 1. Handle nested `"languages"` insertions first if `"languages"` already exists as an object.
+    let has_languages_obj = obj.get("languages").is_some_and(Value::is_object);
+    let mut need_root_languages_block = false;
+
+    if need_dart || need_yaml {
+        if has_languages_obj {
+            for (lang_name, needed) in [("Dart", need_dart), ("YAML", need_yaml)] {
+                if !needed {
+                    continue;
+                }
+                let root_open = find_jsonc_root_object_open(&text)?;
+                let langs_open = find_jsonc_child_object_open(&text, root_open, "languages")?;
+                let lang_val = obj.get("languages").and_then(|l| l.get(lang_name));
+                match lang_val {
+                    None => {
+                        let entry = format!(
+                            "    \"{lang_name}\": {{\n      \"inlay_hints\": {{\n        \"enabled\": true\n      }}\n    }}"
+                        );
+                        text = insert_entries_into_jsonc_object(&text, langs_open, "  ", &[entry])?;
+                        changed += 1;
+                    }
+                    Some(v) if v.is_object() => {
+                        let lang_open =
+                            find_jsonc_child_object_open(&text, langs_open, lang_name)?;
+                        let ih_val = v.get("inlay_hints");
+                        match ih_val {
+                            None => {
+                                let entry =
+                                    "      \"inlay_hints\": {\n        \"enabled\": true\n      }"
+                                        .to_string();
+                                text = insert_entries_into_jsonc_object(
+                                    &text,
+                                    lang_open,
+                                    "    ",
+                                    &[entry],
+                                )?;
+                                changed += 1;
+                            }
+                            Some(ih) if ih.is_object() => {
+                                let ih_open = find_jsonc_child_object_open(
+                                    &text,
+                                    lang_open,
+                                    "inlay_hints",
+                                )?;
+                                let entry = "        \"enabled\": true".to_string();
+                                text = insert_entries_into_jsonc_object(
+                                    &text,
+                                    ih_open,
+                                    "      ",
+                                    &[entry],
+                                )?;
+                                changed += 1;
+                            }
+                            _ => return None,
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+        } else if !obj.contains_key("languages") {
+            need_root_languages_block = true;
+        } else {
+            return None;
+        }
+    }
+
+    // 2. Insert any missing top-level keys right before the root closing `}`.
+    let mut root_entries: Vec<String> = Vec::new();
+    if need_code_lens {
+        root_entries.push("  \"code_lens\": \"on\"".to_string());
+        changed += 1;
+    }
+    if need_doc_colors {
+        root_entries.push("  \"lsp_document_colors\": \"inlay\"".to_string());
+        changed += 1;
+    }
+    if need_root_languages_block {
+        let mut lang_blocks = Vec::new();
+        if need_dart {
+            lang_blocks.push(
+                "    \"Dart\": {\n      \"inlay_hints\": {\n        \"enabled\": true\n      }\n    }",
+            );
+            changed += 1;
+        }
+        if need_yaml {
+            lang_blocks.push(
+                "    \"YAML\": {\n      \"inlay_hints\": {\n        \"enabled\": true\n      }\n    }",
+            );
+            changed += 1;
+        }
+        root_entries.push(format!(
+            "  \"languages\": {{\n{}\n  }}",
+            lang_blocks.join(",\n")
+        ));
+    }
+
+    if !root_entries.is_empty() {
+        let root_open = find_jsonc_root_object_open(&text)?;
+        text = insert_entries_into_jsonc_object(&text, root_open, "", &root_entries)?;
+    }
+
+    Some((text, changed))
+}
+
+fn find_jsonc_root_object_open(raw: &str) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+        } else if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+        } else if b == b'{' {
+            return Some(i);
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn find_jsonc_object_close_and_last_token(
+    raw: &str,
+    open_brace_idx: usize,
+) -> Option<(usize, Option<(usize, u8)>)> {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    if open_brace_idx >= len || bytes[open_brace_idx] != b'{' {
+        return None;
+    }
+
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut last_depth1_token: Option<(usize, u8)> = None;
+    let mut i = open_brace_idx;
+
+    while i < len {
+        let b = bytes[i];
+        if in_string {
+            if b == b'\\' && i + 1 < len {
+                let ch = raw[i + 1..].chars().next()?;
+                i += 1 + ch.len_utf8();
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+                if depth == 1 {
+                    last_depth1_token = Some((i, b'"'));
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        if b == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'{' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b'}' {
+            if depth == 1 {
+                return Some((i, last_depth1_token));
+            }
+            depth = depth.saturating_sub(1);
+            if depth == 1 {
+                last_depth1_token = Some((i, b'}'));
+            }
+            i += 1;
+            continue;
+        }
+
+        if depth == 1 {
+            last_depth1_token = Some((i, b));
+        }
+        let ch = raw[i..].chars().next()?;
+        i += ch.len_utf8();
+    }
+
+    None
+}
+
+fn find_jsonc_child_object_open(
+    raw: &str,
+    parent_open_idx: usize,
+    target_key: &str,
+) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    if parent_open_idx >= len || bytes[parent_open_idx] != b'{' {
+        return None;
+    }
+
+    let skip_ws_and_comments = |mut idx: usize| -> usize {
+        while idx < len {
+            let b = bytes[idx];
+            if b.is_ascii_whitespace() {
+                idx += 1;
+            } else if b == b'/' && idx + 1 < len && bytes[idx + 1] == b'/' {
+                idx += 2;
+                while idx < len && bytes[idx] != b'\n' {
+                    idx += 1;
+                }
+            } else if b == b'/' && idx + 1 < len && bytes[idx + 1] == b'*' {
+                idx += 2;
+                while idx + 1 < len && !(bytes[idx] == b'*' && bytes[idx + 1] == b'/') {
+                    idx += 1;
+                }
+                idx = (idx + 2).min(len);
+            } else {
+                break;
+            }
+        }
+        idx
+    };
+
+    let mut depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut i = parent_open_idx;
+
+    while i < len {
+        i = skip_ws_and_comments(i);
+        if i >= len {
+            break;
+        }
+        let b = bytes[i];
+        if b == b'"' {
+            let str_start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    let ch = raw[i + 1..].chars().next()?;
+                    i += 1 + ch.len_utf8();
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    let ch = raw[i..].chars().next()?;
+                    i += ch.len_utf8();
+                }
+            }
+            let str_end = i;
+            if depth == 1 && bracket_depth == 0 {
+                let after_key = skip_ws_and_comments(str_end);
+                if after_key < len && bytes[after_key] == b':' {
+                    let val_start = skip_ws_and_comments(after_key + 1);
+                    if let Ok(parsed_key) = serde_json::from_str::<String>(&raw[str_start..str_end])
+                        && parsed_key == target_key
+                    {
+                        return (val_start < len && bytes[val_start] == b'{').then_some(val_start);
+                    }
+                }
+            }
+            continue;
+        }
+        match b {
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                if depth == 1 {
+                    return None;
+                }
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'[' => {
+                bracket_depth += 1;
+                i += 1;
+            }
+            b']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                i += 1;
+            }
+            _ => {
+                let ch = raw[i..].chars().next()?;
+                i += ch.len_utf8();
+            }
+        }
+    }
+
+    None
+}
+
+fn insert_entries_into_jsonc_object(
+    raw: &str,
+    open_brace_idx: usize,
+    close_indent: &str,
+    formatted_entries: &[String],
+) -> Option<String> {
+    if formatted_entries.is_empty() {
+        return Some(raw.to_string());
+    }
+    let (close_idx, last_tok) = find_jsonc_object_close_and_last_token(raw, open_brace_idx)?;
+    let entries_joined = formatted_entries.join(",\n");
+
+    match last_tok {
+        None => {
+            let inside = raw[open_brace_idx + 1..close_idx].trim_end_matches([' ', '\t']);
+            let leading_nl = if inside.ends_with('\n') { "" } else { "\n" };
+            Some(format!(
+                "{}{}{}{}\n{}{}",
+                &raw[..=open_brace_idx],
+                inside,
+                leading_nl,
+                entries_joined,
+                close_indent,
+                &raw[close_idx..]
+            ))
+        }
+        Some((tok_idx, tok_byte)) => {
+            let before_close = raw[tok_idx + 1..close_idx].trim_end_matches([' ', '\t']);
+            let leading_nl = if before_close.ends_with('\n') {
+                ""
+            } else {
+                "\n"
+            };
+            Some(format!(
+                "{}{}{}{}{}\n{}{}",
+                &raw[..=tok_idx],
+                if tok_byte == b',' { "" } else { "," },
+                before_close,
+                leading_nl,
+                entries_joined,
+                close_indent,
+                &raw[close_idx..]
+            ))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1410,6 +2091,89 @@ mod tests {
         assert_eq!(
             clean["args"],
             json!(["ctl", "clean", "--project", "apps/mobile"])
+        );
+    }
+
+    #[test]
+    fn losslessly_inserts_zed_1_33_settings_into_jsonc_preserving_all_comments_and_user_choices() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let settings_path = dir.path().join("settings.json");
+
+        // 1. User settings.json with header comments, inline comments, and trailing commas
+        let initial = r#"// Zed settings
+// Custom user comments must stay intact!
+{
+  "project_panel": {
+    "dock": "left"
+  },
+  "disable_ai": true,
+  "theme": {
+    "mode": "system",
+    "light": "One Light",
+    "dark": "One Dark",
+  },
+  // Trailing comment right before root closing brace
+}
+"#;
+        fs::write(&settings_path, initial).expect("write initial");
+
+        let status_before = check_zed_editor_assist_status(Some(&settings_path), &[]);
+        assert!(!status_before.code_lens_configured);
+        assert!(!status_before.dart_inlay_hints_configured);
+        assert!(!status_before.yaml_inlay_hints_configured);
+
+        let changed = sync_zed_settings_file(&settings_path, true, false).expect("sync global");
+        assert_eq!(changed, 4);
+
+        let updated = fs::read_to_string(&settings_path).expect("read updated");
+        assert!(updated.contains("// Custom user comments must stay intact!"));
+        assert!(updated.contains("// Trailing comment right before root closing brace"));
+
+        let parsed: Value = serde_json::from_str(&strip_jsonc(&updated)).expect("valid jsonc");
+        assert_eq!(parsed["code_lens"], "on");
+        assert_eq!(parsed["lsp_document_colors"], "inlay");
+        assert_eq!(parsed["languages"]["Dart"]["inlay_hints"]["enabled"], true);
+        assert_eq!(parsed["languages"]["YAML"]["inlay_hints"]["enabled"], true);
+        assert_eq!(parsed["disable_ai"], true);
+
+        // Idempotent second run changes 0 keys
+        assert_eq!(
+            sync_zed_settings_file(&settings_path, true, false).expect("idempotent"),
+            0
+        );
+
+        // 2. Existing `"languages"` object with comments & explicit user `"code_lens": "off"` is respected
+        let custom_langs = r#"{
+  "code_lens": "off",
+  "languages": {
+    // Keep Rust custom config
+    "Rust": {
+      "tab_size": 4
+    },
+    "Dart": {
+      "tab_size": 2
+    }
+  }
+}
+"#;
+        fs::write(&settings_path, custom_langs).expect("write custom langs");
+        let changed_nested =
+            sync_zed_settings_file(&settings_path, true, false).expect("sync nested");
+        // Only lsp_document_colors + Dart.inlay_hints + YAML.inlay_hints added; code_lens: "off" respected!
+        assert_eq!(changed_nested, 3);
+        let nested_raw = fs::read_to_string(&settings_path).expect("read nested");
+        assert!(nested_raw.contains("// Keep Rust custom config"));
+        let nested_parsed: Value =
+            serde_json::from_str(&strip_jsonc(&nested_raw)).expect("valid nested jsonc");
+        assert_eq!(nested_parsed["code_lens"], "off");
+        assert_eq!(nested_parsed["languages"]["Dart"]["tab_size"], 2);
+        assert_eq!(
+            nested_parsed["languages"]["Dart"]["inlay_hints"]["enabled"],
+            true
+        );
+        assert_eq!(
+            nested_parsed["languages"]["YAML"]["inlay_hints"]["enabled"],
+            true
         );
     }
 }

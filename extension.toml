@@ -6,6 +6,15 @@ authors = ["Matkurban <https://github.com/Matkurban>"]
 description = "VS Code-grade Flutter workflow suite for Zed: DAP debugging, Native GPUI DevTools, Closing Labels, Color Previews, pubspec dependency version checker & upgrades, live flutter daemon, and ctl CLI"
 repository = "https://github.com/Matkurban/flutter-debugger"
 
+[lib]
+kind = "Rust"
+version = "0.7.0"
+
+[[capabilities]]
+kind = "process:exec"
+command = "*"
+args = ["--version"]
+
 [language_servers.flutter-debugger]
 name = "Flutter Debugger"
 languages = ["Dart", "YAML"]

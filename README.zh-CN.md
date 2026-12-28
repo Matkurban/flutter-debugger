@@ -65,8 +65,9 @@
 3. 在任意 Flutter 项目根目录执行：
    ```bash
    flutter-debugger-server init-zed
+   flutter-debugger-server ctl setup-zed
    ```
-   该命令会自动扫描 Android Gradle / iOS Scheme flavors 与 `lib/main*.dart`，无损生成或合并 `.zed/debug.json`（含 `Flutter: Current Test (Breakpoints)`）与 `.zed/tasks.json`。
+   `init-zed` 会自动扫描 Android Gradle / iOS Scheme flavors 与 `lib/main*.dart`，无损生成或合并 `.zed/debug.json`（含 `Flutter: Current Test (Breakpoints)`）、`.zed/tasks.json` 与 `.zed/settings.json`；`ctl setup-zed`（`./scripts/install-local.sh` 也会自动调用）会在保留全部注释的前提下为 Zed 1.33+ 无损开启 `~/.config/zed/settings.json` 中的 `code_lens`、`lsp_document_colors` 及 `Dart`/`YAML` `inlay_hints`。
 
 ---
 
@@ -80,8 +81,17 @@
 {
   "lsp_document_colors": "inlay",
   "code_lens": "on",
-  "inlay_hints": {
-    "enabled": true
+  "languages": {
+    "Dart": {
+      "inlay_hints": {
+        "enabled": true
+      }
+    },
+    "YAML": {
+      "inlay_hints": {
+        "enabled": true
+      }
+    }
   },
   "lsp": {
     "flutter-debugger": {

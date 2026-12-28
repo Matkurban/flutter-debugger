@@ -17,7 +17,7 @@ use crate::cache::{
     normalize_project_key, now_unix, resolve_canonical_device_key, resolve_effective_device,
 };
 use crate::dap::open_url_in_browser;
-use crate::debug_config::run_init_zed;
+use crate::debug_config::{run_init_zed, sync_global_zed_user_settings};
 use crate::devtools::resolve_or_start_devtools_url;
 use crate::emulators::{launch_emulator, list_emulators};
 use crate::ipc::{
@@ -80,6 +80,16 @@ pub async fn run_ctl(args: Vec<String>) -> Result<(), String> {
         "doctor" => cmd_passthrough_flutter(rest, &["doctor", "-v"]).await,
         "create" => cmd_create_interactive(rest).await,
         "init-zed" => run_init_zed(rest),
+        "setup-zed" => {
+            let force = rest.iter().any(|a| a == "--force" || a == "-f");
+            let (path, changed) = sync_global_zed_user_settings(force)
+                .map_err(|e| format!("Failed to update Zed user settings: {e}"))?;
+            println!(
+                "Updated {} ({changed} setting(s) added/updated)",
+                path.display()
+            );
+            Ok(())
+        }
         "print-zed-config" => {
             print_recommended_zed_config();
             Ok(())
@@ -121,6 +131,7 @@ Run & Workflow:
   pub-get | pub-upgrade [--tighten] | pub-outdated | clean | doctor
                                          Run standard Flutter/Dart CLI commands
   create                                 Interactive `flutter create` prompt
+  setup-zed [--force]                    Losslessly enable CodeLens, Color Previews & Dart/YAML Inlay Hints in Zed settings.json
   print-zed-config                       Print recommended Zed settings.json & keymap.json"
     );
 }
@@ -1828,8 +1839,17 @@ pub fn print_recommended_zed_config() {
 {{
   "lsp_document_colors": "inlay",
   "code_lens": "on",
-  "inlay_hints": {{
-    "enabled": true
+  "languages": {{
+    "Dart": {{
+      "inlay_hints": {{
+        "enabled": true
+      }}
+    }},
+    "YAML": {{
+      "inlay_hints": {{
+        "enabled": true
+      }}
+    }}
   }},
   "lsp": {{
     "flutter-debugger": {{

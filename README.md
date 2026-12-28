@@ -65,8 +65,9 @@ The WASM extension automatically downloads the matching `flutter-debugger-server
 3. Inside any Flutter project root, run:
    ```bash
    flutter-debugger-server init-zed
+   flutter-debugger-server ctl setup-zed
    ```
-   This scans Android Gradle / iOS Scheme flavors and `lib/main*.dart`, then losslessly creates or merges `.zed/debug.json` (including `Flutter: Current Test (Breakpoints)`) and `.zed/tasks.json`.
+   `init-zed` scans Android Gradle / iOS Scheme flavors and `lib/main*.dart`, then losslessly creates or merges `.zed/debug.json` (including `Flutter: Current Test (Breakpoints)`), `.zed/tasks.json`, and `.zed/settings.json`. `ctl setup-zed` (also run automatically by `./scripts/install-local.sh`) losslessly enables global `code_lens`, `lsp_document_colors`, and Dart/YAML `inlay_hints` in `~/.config/zed/settings.json` for Zed 1.33+ without altering comments.
 
 ---
 
@@ -80,8 +81,17 @@ Run `flutter-debugger-server ctl print-zed-config` anytime to print these snippe
 {
   "lsp_document_colors": "inlay",
   "code_lens": "on",
-  "inlay_hints": {
-    "enabled": true
+  "languages": {
+    "Dart": {
+      "inlay_hints": {
+        "enabled": true
+      }
+    },
+    "YAML": {
+      "inlay_hints": {
+        "enabled": true
+      }
+    }
   },
   "lsp": {
     "flutter-debugger": {

@@ -18,18 +18,20 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, RwLock, Semaphore};
 use tower_lsp_server::jsonrpc::Result as RpcResult;
 use tower_lsp_server::ls_types::{
-    CodeAction, CodeActionKind, CodeActionOptions, CodeActionOrCommand, CodeActionParams,
-    CodeActionProviderCapability, CodeActionResponse, CodeLens, CodeLensOptions, CodeLensParams,
-    ColorInformation, ColorPresentation, ColorPresentationParams, ColorProviderCapability, Command,
-    CompletionOptions, CompletionParams, CompletionResponse, DidChangeConfigurationParams,
-    DidChangeTextDocumentParams, DidChangeWatchedFilesParams, DidCloseTextDocumentParams,
-    DidOpenTextDocumentParams, DidSaveTextDocumentParams, DocumentColorParams, DocumentLink,
-    DocumentLinkOptions, DocumentLinkParams, ExecuteCommandOptions, ExecuteCommandParams, Hover,
-    HoverContents, HoverParams, HoverProviderCapability, InitializeParams, InitializeResult,
-    InitializedParams, InlayHint, InlayHintParams, MarkupContent, MarkupKind, MessageType, OneOf,
-    Position, Range, Registration, ServerCapabilities, ServerInfo, ShowDocumentParams,
-    TextDocumentSyncCapability, TextDocumentSyncKind, Uri,
-    request::{CodeLensRefresh, Request, ShowDocument},
+    ApplyWorkspaceEditParams, CodeAction, CodeActionKind, CodeActionOptions, CodeActionOrCommand,
+    CodeActionParams, CodeActionProviderCapability, CodeActionResponse, CodeLens, CodeLensOptions,
+    CodeLensParams, ColorInformation, ColorPresentation, ColorPresentationParams,
+    ColorProviderCapability, Command, CompletionOptions, CompletionParams, CompletionResponse,
+    DidChangeConfigurationParams, DidChangeTextDocumentParams, DidChangeWatchedFilesParams,
+    DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
+    DocumentColorParams, DocumentLink, DocumentLinkOptions, DocumentLinkParams,
+    ExecuteCommandOptions, ExecuteCommandParams, Hover, HoverContents, HoverParams,
+    HoverProviderCapability, InitializeParams, InitializeResult, InitializedParams, InlayHint,
+    InlayHintParams, MarkupContent, MarkupKind, MessageActionItem, MessageType, OneOf, Position,
+    Range, Registration, ServerCapabilities, ServerInfo, ShowDocumentParams,
+    ShowMessageRequestParams, TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit, Uri,
+    WorkspaceEdit,
+    request::{ApplyWorkspaceEdit, CodeLensRefresh, Request, ShowDocument, ShowMessageRequest},
 };
 use tower_lsp_server::{Client, LanguageServer, LspService, Server};
 
@@ -38,7 +40,10 @@ use crate::cache::{
     resolve_canonical_device_key, resolve_effective_device,
 };
 use crate::daemon::FlutterDaemonManager;
-use crate::debug_config::ensure_zed_debug_config_for_root;
+use crate::debug_config::{
+    check_zed_editor_assist_status, default_zed_user_settings_path,
+    ensure_zed_debug_config_for_root, sync_global_zed_user_settings,
+};
 use crate::devtools::resolve_or_start_devtools_url;
 use crate::ipc::{
     IpcRequest, ServiceOverlay, find_related_sessions_for_project, list_active_sessions,
@@ -82,6 +87,8 @@ impl Request for InlayHintRefreshRequest {
 }
 
 const SUPPORTED_COMMANDS: &[&str] = &[
+    "flutterDebugger.applyPubEdit",
+    "flutterDebugger.setupZedSettings",
     "flutterDebugger.refreshPubVersions",
     "flutterDebugger.ignorePubUpdate",
     "flutterDebugger.unignorePubUpdate",
@@ -1333,10 +1340,10 @@ impl LanguageServer for FlutterLspBackend {
         }
 
         if let Some(flutter_proj) = discovered
-            .into_iter()
+            .iter()
             .find(|p| p.kind == ProjectKind::Flutter)
         {
-            let root = flutter_proj.root;
+            let root = flutter_proj.root.clone();
             let custom_sdk = self.config.read().await.flutter_sdk_path.clone();
             self.log_info(format!(
                 "Starting Flutter device daemon eagerly for `{}`",
@@ -1350,6 +1357,16 @@ impl LanguageServer for FlutterLspBackend {
                     this.maybe_scan_devices_in_background(root, false).await;
                 });
             }
+        }
+
+        if !discovered.is_empty() {
+            let prompt_client = self.client.clone();
+            let prompt_cache = self.cache.clone();
+            let prompt_roots = roots.clone();
+            tokio::spawn(async move {
+                maybe_prompt_zed_editor_assist_settings(prompt_client, prompt_cache, prompt_roots)
+                    .await;
+            });
         }
 
         let cache = self.cache.clone();
@@ -1926,7 +1943,8 @@ impl LanguageServer for FlutterLspBackend {
                 Ok(Some(filtered))
             }
             DocumentKind::Pubspec | DocumentKind::PubspecOverrides => {
-                let hints = build_pubspec_inlay_hints(&evaluations, params.range, &cfg.pubspec);
+                let hints =
+                    build_pubspec_inlay_hints(&uri, &evaluations, params.range, &cfg.pubspec);
                 Ok(Some(hints))
             }
             DocumentKind::Ignored => Ok(None),
@@ -2050,21 +2068,88 @@ impl LanguageServer for FlutterLspBackend {
                     return Ok(None);
                 };
                 let cursor_line = params.range.start.line;
-                if let Some(parsed) = dart
-                    && parsed.role.is_runnable_test()
-                    && let Some(entry) = parsed.tests.iter().find(|t| t.line == cursor_line)
-                {
-                    let title = format!("Run Test: {}", entry.local_name);
-                    actions.push(CodeActionOrCommand::CodeAction(CodeAction {
-                        title: title.clone(),
-                        kind: Some(CodeActionKind::SOURCE),
-                        command: Some(Command {
-                            title,
-                            command: "flutterDebugger.runTest".to_string(),
-                            arguments: Some(vec![json!(uri_str), json!(entry.full_name)]),
-                        }),
-                        ..Default::default()
-                    }));
+                if let Some(ref parsed) = dart {
+                    if parsed.role.is_runnable_test() {
+                        if let Some(entry) = parsed.tests.iter().find(|t| t.line == cursor_line) {
+                            let label_prefix = if entry.is_group {
+                                "Run Test Group"
+                            } else {
+                                "Run Test"
+                            };
+                            let title = format!("{label_prefix}: {}", entry.local_name);
+                            actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+                                title: title.clone(),
+                                kind: Some(CodeActionKind::SOURCE),
+                                command: Some(Command {
+                                    title,
+                                    command: "flutterDebugger.runTest".to_string(),
+                                    arguments: Some(vec![json!(uri_str), json!(entry.full_name)]),
+                                }),
+                                ..Default::default()
+                            }));
+                        }
+                        if parsed.main_line == Some(cursor_line) {
+                            let title = "Dart/Flutter: Run All Tests in File".to_string();
+                            actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+                                title: title.clone(),
+                                kind: Some(CodeActionKind::SOURCE),
+                                command: Some(Command {
+                                    title,
+                                    command: "flutterDebugger.runTest".to_string(),
+                                    arguments: Some(vec![json!(uri_str)]),
+                                }),
+                                ..Default::default()
+                            }));
+                        }
+                    } else if parsed.role == DartFileRole::AppOrScript
+                        && project.kind == ProjectKind::Flutter
+                        && parsed.main_line == Some(cursor_line)
+                    {
+                        let workspace_roots = self.workspace_roots.read().await.clone();
+                        let has_session = read_related_session_record(
+                            &self.cache,
+                            &project.root,
+                            &workspace_roots,
+                        )
+                        .is_some();
+
+                        if has_session {
+                            for (title, cmd) in [
+                                ("Flutter: Hot Reload", "flutterDebugger.hotReload"),
+                                ("Flutter: Hot Restart", "flutterDebugger.hotRestart"),
+                                ("Flutter: Open Native DevTools", "flutterDebugger.openNativeDevTools"),
+                                ("Flutter: Open Web DevTools", "flutterDebugger.openDevTools"),
+                                ("Flutter: Stop App", "flutterDebugger.stopApp"),
+                            ] {
+                                actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+                                    title: title.to_string(),
+                                    kind: Some(CodeActionKind::SOURCE),
+                                    command: Some(Command {
+                                        title: title.to_string(),
+                                        command: cmd.to_string(),
+                                        arguments: Some(vec![json!(uri_str)]),
+                                    }),
+                                    ..Default::default()
+                                }));
+                            }
+                        } else {
+                            for (title, cmd) in [
+                                ("Flutter: Switch Target Device", "flutterDebugger.cycleDevice"),
+                                ("Flutter: Open Native DevTools", "flutterDebugger.openNativeDevTools"),
+                            ] {
+                                actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+                                    title: title.to_string(),
+                                    kind: Some(CodeActionKind::SOURCE),
+                                    command: Some(Command {
+                                        title: title.to_string(),
+                                        command: cmd.to_string(),
+                                        arguments: Some(vec![json!(uri_str)]),
+                                    }),
+                                    ..Default::default()
+                                }));
+                            }
+                        }
+                    }
                 }
 
                 if let Some(path) = uri_to_file_path(&uri)
@@ -2091,6 +2176,7 @@ impl LanguageServer for FlutterLspBackend {
                     for (title, cmd) in [
                         ("Flutter: Switch Target Device", "flutterDebugger.cycleDevice"),
                         ("Flutter: Generate .zed Config", "flutterDebugger.generateDebugConfig"),
+                        ("Flutter: Enable Zed CodeLens & Inlay Hints", "flutterDebugger.setupZedSettings"),
                         ("Flutter: Clean Project", "flutterDebugger.clean"),
                         ("Flutter: Run Doctor", "flutterDebugger.doctor"),
                     ] {
@@ -2136,6 +2222,64 @@ impl LanguageServer for FlutterLspBackend {
         .await;
 
         match params.command.as_str() {
+            "flutterDebugger.applyPubEdit" => {
+                let start_line = params.arguments.get(1).and_then(Value::as_u64);
+                let start_char = params.arguments.get(2).and_then(Value::as_u64);
+                let end_line = params.arguments.get(3).and_then(Value::as_u64);
+                let end_char = params.arguments.get(4).and_then(Value::as_u64);
+                let new_text = params.arguments.get(5).and_then(Value::as_str);
+                if let (Some(sl), Some(sc), Some(el), Some(ec), Some(text)) =
+                    (start_line, start_char, end_line, end_char, new_text)
+                {
+                    let range = Range::new(
+                        Position::new(sl as u32, sc as u32),
+                        Position::new(el as u32, ec as u32),
+                    );
+                    let mut changes = HashMap::new();
+                    changes.insert(
+                        uri.clone(),
+                        vec![TextEdit {
+                            range,
+                            new_text: text.to_string(),
+                        }],
+                    );
+                    let _ = self
+                        .client
+                        .send_request::<ApplyWorkspaceEdit>(ApplyWorkspaceEditParams {
+                            label: Some("Update pubspec dependency version".to_string()),
+                            edit: WorkspaceEdit {
+                                changes: Some(changes),
+                                ..Default::default()
+                            },
+                        })
+                        .await;
+                }
+            }
+            "flutterDebugger.setupZedSettings" => {
+                match sync_global_zed_user_settings(false) {
+                    Ok((path, changed)) => {
+                        let _ = self.client.send_request::<InlayHintRefreshRequest>(()).await;
+                        let _ = self.client.send_request::<CodeLensRefresh>(()).await;
+                        self.client
+                            .show_message(
+                                MessageType::INFO,
+                                format!(
+                                    "Enabled Zed CodeLens & Dart/YAML Inlay Hints in {} ({changed} setting(s) updated).",
+                                    path.display()
+                                ),
+                            )
+                            .await;
+                    }
+                    Err(err) => {
+                        self.client
+                            .show_message(
+                                MessageType::WARNING,
+                                format!("Failed to update Zed settings.json: {err}"),
+                            )
+                            .await;
+                    }
+                }
+            }
             "flutterDebugger.refreshPubVersions" => {
                 if let Some(text) = self.docs.get(&uri).map(|d| d.text.clone()) {
                     self.analyze_pubspec_document(uri.clone(), text, true).await;
@@ -2495,6 +2639,77 @@ pub async fn run_lsp_server() {
 
     let (service, socket) = LspService::new(FlutterLspBackend::new);
     Server::new(stdin, stdout, socket).serve(service).await;
+}
+
+/// Prompts the user once in Zed 1.33+ when global `code_lens` or Dart/YAML `inlay_hints`
+/// are unconfigured (since Zed 1.33 defaults `code_lens` to `"off"` and `inlay_hints.enabled` to `false`).
+async fn maybe_prompt_zed_editor_assist_settings(
+    client: Client,
+    cache: DiskCache,
+    workspace_roots: Vec<PathBuf>,
+) {
+    let dismiss_marker = cache.root_dir().join("zed_settings_prompt_dismissed");
+    if dismiss_marker.is_file() {
+        return;
+    }
+
+    let global_path = default_zed_user_settings_path();
+    let status = check_zed_editor_assist_status(global_path.as_deref(), &workspace_roots);
+    if status.all_configured() {
+        return;
+    }
+
+    let enable_label = "Enable CodeLens & Inlay Hints";
+    let dismiss_label = "Don't Ask Again";
+    let resp = client
+        .send_request::<ShowMessageRequest>(ShowMessageRequestParams {
+            typ: MessageType::INFO,
+            message: "Flutter Debugger: Zed 1.33+ disables CodeLens and Inlay Hints by default (needed for Closing Labels, pubspec version hints, and Run/Hot Reload buttons). Enable them for Dart & YAML?".to_string(),
+            actions: Some(vec![
+                MessageActionItem {
+                    title: enable_label.to_string(),
+                    properties: HashMap::new(),
+                },
+                MessageActionItem {
+                    title: dismiss_label.to_string(),
+                    properties: HashMap::new(),
+                },
+            ]),
+        })
+        .await;
+
+    match resp {
+        Ok(Some(item)) if item.title == enable_label => {
+            match sync_global_zed_user_settings(false) {
+                Ok((path, changed)) => {
+                    let _ = client.send_request::<InlayHintRefreshRequest>(()).await;
+                    let _ = client.send_request::<CodeLensRefresh>(()).await;
+                    client
+                        .show_message(
+                            MessageType::INFO,
+                            format!(
+                                "Enabled CodeLens & Dart/YAML Inlay Hints in {} ({changed} setting(s) added).",
+                                path.display()
+                            ),
+                        )
+                        .await;
+                }
+                Err(err) => {
+                    client
+                        .show_message(
+                            MessageType::WARNING,
+                            format!("Could not update Zed settings.json: {err}"),
+                        )
+                        .await;
+                }
+            }
+        }
+        Ok(Some(item)) if item.title == dismiss_label => {
+            let _ = std::fs::create_dir_all(cache.root_dir());
+            let _ = std::fs::write(dismiss_marker, "1\n");
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]
