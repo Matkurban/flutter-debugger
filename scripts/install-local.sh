@@ -79,20 +79,24 @@ elif [[ -f "${XDG_DATA_HOME:-$HOME/.local/share}/zed/extensions/index.json" ]]; 
   ZED_EXT_INDEX="${XDG_DATA_HOME:-$HOME/.local/share}/zed/extensions/index.json"
 fi
 if [[ -n "$ZED_EXT_INDEX" ]] && command -v python3 >/dev/null 2>&1; then
-  python3 - "$ZED_EXT_INDEX" <<'PY' || true
-import json, pathlib, sys
+  python3 - "$ZED_EXT_INDEX" "$REPO_ROOT/extension.toml" <<'PY' || true
+import json, pathlib, re, sys
 idx_path = pathlib.Path(sys.argv[1])
+ext_toml = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
+m_ver = re.search(r'^version\s*=\s*"([^"]+)"', ext_toml, re.M)
 data = json.loads(idx_path.read_text(encoding="utf-8"))
 ext = data.get("extensions", {}).get("flutter-debugger")
 if ext and ext.get("dev"):
     manifest = ext.setdefault("manifest", {})
+    if m_ver:
+        manifest["version"] = m_ver.group(1)
     manifest["lib"] = {"kind": "Rust", "version": "0.7.0"}
     caps = manifest.setdefault("capabilities", [])
     needed = {"kind": "process:exec", "command": "*", "args": ["--version"]}
     if needed not in caps:
         caps.append(needed)
     idx_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    print(f"  Synced dev-extension manifest capabilities in {idx_path}")
+    print(f"  Synced dev-extension manifest (v{manifest.get('version')}) in {idx_path}")
 PY
 fi
 

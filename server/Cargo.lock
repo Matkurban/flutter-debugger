@@ -313,7 +313,7 @@ dependencies = [
 
 [[package]]
 name = "flutter-debugger-protocol"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "dirs",
  "serde",
@@ -323,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "flutter-debugger-server"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "dashmap",
  "dirs",

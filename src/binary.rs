@@ -68,7 +68,7 @@ impl BinaryResolver {
         worktree: &zed::Worktree,
     ) -> Result<String> {
         let (platform, arch) = zed::current_platform();
-        let required_ver = parse_semver_triplet(REQUIRED_SERVER_VERSION).unwrap_or((0, 3, 0));
+        let required_ver = parse_semver_triplet(REQUIRED_SERVER_VERSION).unwrap_or((0, 4, 0));
         let candidates = collect_local_binary_candidates(worktree, platform);
 
         let mut skipped_outdated: Vec<(String, String)> = Vec::new();
